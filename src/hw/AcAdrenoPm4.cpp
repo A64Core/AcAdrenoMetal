@@ -654,9 +654,53 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_VFD_STEREO_RENDERING_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_VPC_SO_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SU_CNTL, 0u); // No face culling by default
-  Cs.EmitReg (REG_A6XX_GRAS_CL_CNTL, A6XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z);
+  Cs.EmitReg (REG_A6XX_GRAS_CL_CNTL, A6XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z | A6XX_GRAS_CL_CNTL_VP_CLIP_CODE_IGNORE);
+  Cs.EmitReg (REG_A6XX_GRAS_CL_ARRAY_SIZE, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_CL_GUARDBAND_CLIP_ADJ, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_POINT_MINMAX,
+              A6XX_GRAS_SU_POINT_MINMAX_MIN (1.0f) | A6XX_GRAS_SU_POINT_MINMAX_MAX (1.0f));
+  Cs.EmitReg (REG_A6XX_GRAS_SU_POINT_SIZE, A6XX_GRAS_SU_POINT_SIZE (1.0f));
+  Cs.EmitReg (REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_STENCIL_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_LRZ_PS_INPUT_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SU_VS_SIV_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_RAST_CNTL, A6XX_VPC_RAST_CNTL_MODE (POLYMODE6_TRIANGLES));
+  Cs.EmitReg (REG_A6XX_PC_DGEN_RAST_CNTL, A6XX_PC_DGEN_RAST_CNTL_MODE (POLYMODE6_TRIANGLES));
+  Cs.EmitReg (REG_A6XX_PC_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_PC_PS_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_PC_RAST_STREAM_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_RAST_STREAM_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_REPLACE_MODE_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_ROTATION_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_UNKNOWN_9210, 0u);
+  Cs.EmitReg (REG_A6XX_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_TPL1_PS_ROTATION_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_TPL1_PS_SWIZZLE_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_SP_UNKNOWN_A9A8, 0u);
+  Cs.EmitReg (REG_A6XX_SP_GFX_USIZE, 0u);
+  Cs.EmitReg (REG_A6XX_RB_ALPHA_TEST_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_DITHER_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_DEPTH_BOUND_MIN, A6XX_RB_DEPTH_BOUND_MIN (0.0f));
+  Cs.EmitReg (REG_A6XX_RB_DEPTH_BOUND_MAX, A6XX_RB_DEPTH_BOUND_MAX (1.0f));
+  Cs.EmitReg (REG_A6XX_RB_PS_SAMPLEFREQ_CNTL, 0u);
+  Cs.Pkt4 (REG_A6XX_RB_UNKNOWN_8818, 7u);
+  for (uint32_t i = 0; i < 7u; ++i) {
+    Cs.Emit (0u);
+  }
+  Cs.EmitReg (REG_A6XX_RB_UNKNOWN_88F0, 0u);
+  Cs.EmitReg (REG_A6XX_RB_UNKNOWN_8A00, 0u);
+  Cs.EmitReg (REG_A6XX_RB_UNKNOWN_8A10, 0u);
+  Cs.EmitReg (REG_A6XX_RB_UNKNOWN_8A20, 0u);
+  Cs.EmitReg (REG_A6XX_RB_UNKNOWN_8A30, 0u);
+  for (uint32_t i = 0; i < 32u; ++i) {
+    Cs.EmitReg (REG_A6XX_VFD_VERTEX_BUFFER_SIZE (i), 0u);
+  }
   Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_3, A6XX_SP_REG_PROG_ID_3_LINELENGTHREGID (kInvalidReg) |
                                            A6XX_SP_REG_PROG_ID_3_FOVEATIONQUALITYREGID (kInvalidReg));
 
@@ -751,6 +795,13 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.Pkt4 (REG_A6XX_GRAS_CL_VIEWPORT_ZCLAMP (0u), 2u);
   Cs.Emit (FloatToU32 (0.0f));
   Cs.Emit (FloatToU32 (1.0f));
+
+  Cs.Pkt4 (REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR (0u), 2u);
+  Cs.Emit (A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL_X (0u) | A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL_Y (0u));
+  Cs.Emit (A6XX_GRAS_SC_VIEWPORT_SCISSOR_BR_X (Pass.Width - 1u) |
+           A6XX_GRAS_SC_VIEWPORT_SCISSOR_BR_Y (Pass.Height - 1u));
+  Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MIN, A6XX_RB_VIEWPORT_ZCLAMP_MIN (0.0f));
+  Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MAX, A6XX_RB_VIEWPORT_ZCLAMP_MAX (1.0f));
 
   // MSAA = 1x.
   Cs.EmitReg (REG_A6XX_GRAS_SC_RAS_MSAA_CNTL, A6XX_GRAS_SC_RAS_MSAA_CNTL_SAMPLES (MSAA_ONE));
@@ -848,12 +899,24 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     uint32_t               NextVpcLoc = 0u;
     uint8_t                PosVpcLoc  = 0xFFu;
 
-    // Map FS varying slots -> their exact ir3 inloc!
-    std::unordered_map<uint32_t, uint8_t> FsSlotInLoc;
+    // Map FS varying slots -> their exact ir3 inloc & component mask!
+    struct FsVaryingInfo {
+      uint8_t InLoc;
+      uint8_t CompMask;
+    };
+    std::unordered_map<uint32_t, FsVaryingInfo> FsSlotInfo;
+    uint32_t                                    VarMask[4] = {};
     for (const auto &In : Fs.Inputs) {
       if (!In.SysVal && In.Bary) {
-        FsSlotInLoc[In.Slot] = In.InLoc;
-        uint32_t End = static_cast<uint32_t> (In.InLoc) + static_cast<uint32_t> (__builtin_popcount (In.CompMask));
+        FsSlotInfo[In.Slot] = {In.InLoc, In.CompMask};
+        uint32_t Comps      = static_cast<uint32_t> (__builtin_popcount (In.CompMask));
+        for (uint32_t c = 0; c < Comps; ++c) {
+          uint32_t Loc = static_cast<uint32_t> (In.InLoc) + c;
+          if (Loc < 128u) {
+            VarMask[Loc / 32u] |= (1u << (Loc % 32u));
+          }
+        }
+        uint32_t End = static_cast<uint32_t> (In.InLoc) + Comps;
         NextVpcLoc   = std::max (NextVpcLoc, End);
       }
     }
@@ -864,9 +927,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         Links.push_back ({Out.RegId, 0xFu, PosVpcLoc});
         NextVpcLoc += 4u;
       } else {
-        auto It = FsSlotInLoc.find (Out.Slot);
-        if (It != FsSlotInLoc.end ()) {
-          Links.push_back ({Out.RegId, 0xFu, It->second});
+        auto It = FsSlotInfo.find (Out.Slot);
+        if (It != FsSlotInfo.end ()) {
+          Links.push_back ({Out.RegId, It->second.CompMask, It->second.InLoc});
         }
       }
     }
@@ -920,8 +983,19 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                         A6XX_VPC_VS_CNTL_POSITIONLOC (PosVpcLoc) | A6XX_VPC_VS_CNTL_PSIZELOC (0xFFu));
     Cs.EmitReg (REG_A6XX_PC_VS_CNTL, A6XX_PC_VS_CNTL_STRIDE_IN_VPC (StrideInVpc));
     Cs.EmitReg (REG_A6XX_GRAS_CL_VS_CLIP_CULL_DISTANCE, 0u);
-    Cs.EmitReg (REG_A6XX_VPC_VS_CLIP_CULL_CNTL, 0u);
-    Cs.EmitReg (REG_A6XX_VPC_VS_SIV_CNTL, A6XX_VPC_VS_SIV_CNTL_LAYERLOC (0xFFu) | A6XX_VPC_VS_SIV_CNTL_VIEWLOC (0xFFu));
+    Cs.EmitReg (REG_A6XX_VPC_VS_CLIP_CULL_CNTL, A6XX_VPC_VS_CLIP_CULL_CNTL_CLIP_DIST_03_LOC (0xFFu) |
+                                                  A6XX_VPC_VS_CLIP_CULL_CNTL_CLIP_DIST_47_LOC (0xFFu));
+    Cs.EmitReg (REG_A6XX_VPC_VS_CLIP_CULL_CNTL_V2, A6XX_VPC_VS_CLIP_CULL_CNTL_V2_CLIP_DIST_03_LOC (0xFFu) |
+                                                     A6XX_VPC_VS_CLIP_CULL_CNTL_V2_CLIP_DIST_47_LOC (0xFFu));
+    Cs.EmitReg (REG_A6XX_VPC_VS_SIV_CNTL, A6XX_VPC_VS_SIV_CNTL_LAYERLOC (0xFFu) | A6XX_VPC_VS_SIV_CNTL_VIEWLOC (0xFFu) |
+                                            A6XX_VPC_VS_SIV_CNTL_SHADINGRATELOC (0xFFu));
+    Cs.EmitReg (REG_A6XX_VPC_VS_SIV_CNTL_V2, A6XX_VPC_VS_SIV_CNTL_V2_LAYERLOC (0xFFu) |
+                                               A6XX_VPC_VS_SIV_CNTL_V2_VIEWLOC (0xFFu) |
+                                               A6XX_VPC_VS_SIV_CNTL_V2_SHADINGRATELOC (0xFFu));
+    Cs.Pkt4 (REG_A6XX_VPC_VARYING_LM_TRANSFER_CNTL (0u), 4u);
+    for (uint32_t i = 0; i < 4u; ++i) {
+      Cs.Emit (~VarMask[i]);
+    }
 
     // ---- Fragment Shader Program State ----
     uint32_t FsConstLen = std::max<uint32_t> (Fs.ConstLenVec4, 4u);
@@ -994,8 +1068,12 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
                 Fs.UsesFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u);
     Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, (Fs.HasKill ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
-    Cs.EmitReg (REG_A6XX_VPC_PS_CNTL,
-                A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u));
+    Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
+                                        ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) |
+                                        A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
+    Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+                A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
+                  (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
 
     // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
     uint32_t InterpModes[8] = {};
