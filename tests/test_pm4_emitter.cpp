@@ -226,11 +226,25 @@ define <4 x float> @tri_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
   Rp.ScratchTsIova = PoolBuf.GpuIova + 64ULL;
 
   AcAdreno::AcDrawDesc Draw;
-  Draw.VertexShader   = &VsCompiled;
-  Draw.FragmentShader = &FsCompiled;
-  Draw.VertexCount    = 6u;
-  Draw.VsBuffers      = {{0u, 0x100200000ULL}};
-  Draw.FsTextures     = {{0u, 0x100300000ULL, 64u, 64u, 256u, AcAdreno::AcPixelFormat::BGRA8Unorm}};
+  Draw.VertexShader                  = &VsCompiled;
+  Draw.FragmentShader                = &FsCompiled;
+  Draw.VertexCount                   = 6u;
+  Draw.HasFullBlendState             = true;
+  Draw.BlendAttachments[0].Enable    = true;
+  Draw.BlendAttachments[0].RgbSrc    = AcAdreno::AcBlendFactor::SrcAlpha;
+  Draw.BlendAttachments[0].RgbDst    = AcAdreno::AcBlendFactor::OneMinusSrcAlpha;
+  Draw.BlendAttachments[0].AlphaSrc  = AcAdreno::AcBlendFactor::One;
+  Draw.BlendAttachments[0].AlphaDst  = AcAdreno::AcBlendFactor::OneMinusSrcAlpha;
+  Draw.BlendAttachments[0].WriteMask = 0xFu;
+  Draw.DepthStencil.DepthTestEnable  = true;
+  Draw.DepthStencil.DepthWriteEnable = true;
+  Draw.DepthStencil.DepthCompare     = AcAdreno::AcCompareFunc::LessEqual;
+  Draw.VsBuffers                     = {{0u, 0x100200000ULL, 4096u}};
+  Draw.FsTextures                    = {{0u, 0x100300000ULL, 64u, 64u, 256u, AcAdreno::AcPixelFormat::BGRA8Unorm}};
+  Rp.DepthGpuIova                    = 0x100180000ULL;
+  Rp.DepthBytesPerRow                = 256u;
+  Rp.DepthFormat                     = AcAdreno::AcPixelFormat::Depth32Float;
+  Rp.ClearDepth                      = true;
   Rp.Draws.push_back (Draw);
 
   if (!AcAdreno::EmitSysmemRenderPass (RpPm4, Pool, Rp, &Err)) {

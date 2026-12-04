@@ -102,6 +102,7 @@ public:
   bool WaitFence (uint64_t Fence, uint32_t TimeoutMs = 5000u);
   bool FlushCache (uint32_t Handle, uint64_t Offset, uint64_t Size, bool Invalidate = false);
   bool Blit2D (const AcAdrenoBlit2DReq &Req, uint64_t *OutFence = nullptr);
+  bool Log (const char *Message);
 
 private:
   bool               mOpen        = false;

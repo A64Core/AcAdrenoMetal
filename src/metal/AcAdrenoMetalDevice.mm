@@ -81,12 +81,39 @@ AcPixelFormatFromMtl (MTLPixelFormat Fmt)
       return AcPixelFormat::RGBA16Float;
     case MTLPixelFormatR8Unorm:
       return AcPixelFormat::R8Unorm;
+    case MTLPixelFormatA8Unorm:
+      return AcPixelFormat::A8Unorm;
     case MTLPixelFormatRG8Unorm:
       return AcPixelFormat::RG8Unorm;
+    case MTLPixelFormatR16Float:
+      return AcPixelFormat::R16Float;
+    case MTLPixelFormatRG16Float:
+      return AcPixelFormat::RG16Float;
+    case MTLPixelFormatR16Unorm:
+      return AcPixelFormat::R16Unorm;
+    case MTLPixelFormatRG16Unorm:
+      return AcPixelFormat::RG16Unorm;
+    case MTLPixelFormatRGBA16Unorm:
+      return AcPixelFormat::RGBA16Unorm;
     case MTLPixelFormatR32Float:
       return AcPixelFormat::R32Float;
+    case MTLPixelFormatRG32Float:
+      return AcPixelFormat::RG32Float;
     case MTLPixelFormatRGBA32Float:
       return AcPixelFormat::RGBA32Float;
+    case MTLPixelFormatBGR10A2Unorm:
+    case MTLPixelFormatBGR10_XR:
+    case MTLPixelFormatBGR10_XR_sRGB:
+      return AcPixelFormat::BGR10A2Unorm;
+    case MTLPixelFormatRGB10A2Unorm:
+      return AcPixelFormat::RGB10A2Unorm;
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatDepth32Float_Stencil8:
+      return AcPixelFormat::Depth32Float;
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+      return AcPixelFormat::Depth24UnormStencil;
+    case MTLPixelFormatStencil8:
+      return AcPixelFormat::Stencil8;
     default:
       return AcPixelFormat::BGRA8Unorm;
   }
@@ -102,12 +129,265 @@ AcPixelFormatIsSupported (MTLPixelFormat Fmt)
     case MTLPixelFormatRGBA8Unorm_sRGB:
     case MTLPixelFormatRGBA16Float:
     case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatA8Unorm:
     case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRGBA16Unorm:
     case MTLPixelFormatR32Float:
+    case MTLPixelFormatRG32Float:
     case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatBGR10A2Unorm:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatBGR10_XR:
+    case MTLPixelFormatBGR10_XR_sRGB:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatDepth24Unorm_Stencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatStencil8:
       return true;
     default:
       return false;
+  }
+}
+
+AcTextureType
+AcTextureTypeFromMtl (MTLTextureType Type)
+{
+  switch (Type) {
+    case MTLTextureType1D:
+    case MTLTextureType1DArray:
+      return AcTextureType::Tex1D;
+    case MTLTextureType2DArray:
+      return AcTextureType::Tex2DArray;
+    case MTLTextureType3D:
+      return AcTextureType::Tex3D;
+    case MTLTextureTypeCube:
+    case MTLTextureTypeCubeArray:
+      return AcTextureType::TexCube;
+    case MTLTextureType2D:
+    default:
+      return AcTextureType::Tex2D;
+  }
+}
+
+AcCompareFunc
+AcCompareFuncFromMtl (MTLCompareFunction Fn)
+{
+  switch (Fn) {
+    case MTLCompareFunctionNever:
+      return AcCompareFunc::Never;
+    case MTLCompareFunctionLess:
+      return AcCompareFunc::Less;
+    case MTLCompareFunctionEqual:
+      return AcCompareFunc::Equal;
+    case MTLCompareFunctionLessEqual:
+      return AcCompareFunc::LessEqual;
+    case MTLCompareFunctionGreater:
+      return AcCompareFunc::Greater;
+    case MTLCompareFunctionNotEqual:
+      return AcCompareFunc::NotEqual;
+    case MTLCompareFunctionGreaterEqual:
+      return AcCompareFunc::GreaterEqual;
+    case MTLCompareFunctionAlways:
+    default:
+      return AcCompareFunc::Always;
+  }
+}
+
+AcStencilOp
+AcStencilOpFromMtl (MTLStencilOperation Op)
+{
+  switch (Op) {
+    case MTLStencilOperationZero:
+      return AcStencilOp::Zero;
+    case MTLStencilOperationReplace:
+      return AcStencilOp::Replace;
+    case MTLStencilOperationIncrementClamp:
+      return AcStencilOp::IncrClamp;
+    case MTLStencilOperationDecrementClamp:
+      return AcStencilOp::DecrClamp;
+    case MTLStencilOperationInvert:
+      return AcStencilOp::Invert;
+    case MTLStencilOperationIncrementWrap:
+      return AcStencilOp::IncrWrap;
+    case MTLStencilOperationDecrementWrap:
+      return AcStencilOp::DecrWrap;
+    case MTLStencilOperationKeep:
+    default:
+      return AcStencilOp::Keep;
+  }
+}
+
+AcBlendFactor
+AcBlendFactorFromMtl (MTLBlendFactor Factor)
+{
+  switch (Factor) {
+    case MTLBlendFactorZero:
+      return AcBlendFactor::Zero;
+    case MTLBlendFactorOne:
+      return AcBlendFactor::One;
+    case MTLBlendFactorSourceColor:
+      return AcBlendFactor::SrcColor;
+    case MTLBlendFactorOneMinusSourceColor:
+      return AcBlendFactor::OneMinusSrcColor;
+    case MTLBlendFactorSourceAlpha:
+      return AcBlendFactor::SrcAlpha;
+    case MTLBlendFactorOneMinusSourceAlpha:
+      return AcBlendFactor::OneMinusSrcAlpha;
+    case MTLBlendFactorDestinationColor:
+      return AcBlendFactor::DstColor;
+    case MTLBlendFactorOneMinusDestinationColor:
+      return AcBlendFactor::OneMinusDstColor;
+    case MTLBlendFactorDestinationAlpha:
+      return AcBlendFactor::DstAlpha;
+    case MTLBlendFactorOneMinusDestinationAlpha:
+      return AcBlendFactor::OneMinusDstAlpha;
+    case MTLBlendFactorSourceAlphaSaturated:
+      return AcBlendFactor::SrcAlphaSaturated;
+    case MTLBlendFactorBlendColor:
+      return AcBlendFactor::BlendColor;
+    case MTLBlendFactorOneMinusBlendColor:
+      return AcBlendFactor::OneMinusBlendColor;
+    case MTLBlendFactorBlendAlpha:
+      return AcBlendFactor::BlendAlpha;
+    case MTLBlendFactorOneMinusBlendAlpha:
+      return AcBlendFactor::OneMinusBlendAlpha;
+    case MTLBlendFactorSource1Color:
+      return AcBlendFactor::Src1Color;
+    case MTLBlendFactorOneMinusSource1Color:
+      return AcBlendFactor::OneMinusSrc1Color;
+    case MTLBlendFactorSource1Alpha:
+      return AcBlendFactor::Src1Alpha;
+    case MTLBlendFactorOneMinusSource1Alpha:
+      return AcBlendFactor::OneMinusSrc1Alpha;
+    default:
+      return AcBlendFactor::One;
+  }
+}
+
+AcBlendOp
+AcBlendOpFromMtl (MTLBlendOperation Op)
+{
+  switch (Op) {
+    case MTLBlendOperationSubtract:
+      return AcBlendOp::Subtract;
+    case MTLBlendOperationReverseSubtract:
+      return AcBlendOp::ReverseSubtract;
+    case MTLBlendOperationMin:
+      return AcBlendOp::Min;
+    case MTLBlendOperationMax:
+      return AcBlendOp::Max;
+    case MTLBlendOperationAdd:
+    default:
+      return AcBlendOp::Add;
+  }
+}
+
+AcVertexFormat
+AcVertexFormatFromMtl (MTLVertexFormat Fmt)
+{
+  switch (Fmt) {
+    case MTLVertexFormatFloat:
+      return AcVertexFormat::Float;
+    case MTLVertexFormatFloat2:
+      return AcVertexFormat::Float2;
+    case MTLVertexFormatFloat3:
+      return AcVertexFormat::Float3;
+    case MTLVertexFormatFloat4:
+      return AcVertexFormat::Float4;
+    case MTLVertexFormatHalf:
+      return AcVertexFormat::Half;
+    case MTLVertexFormatHalf2:
+      return AcVertexFormat::Half2;
+    case MTLVertexFormatHalf3:
+      return AcVertexFormat::Half3;
+    case MTLVertexFormatHalf4:
+      return AcVertexFormat::Half4;
+    case MTLVertexFormatUChar:
+      return AcVertexFormat::UChar;
+    case MTLVertexFormatUChar2:
+      return AcVertexFormat::UChar2;
+    case MTLVertexFormatUChar3:
+      return AcVertexFormat::UChar3;
+    case MTLVertexFormatUChar4:
+      return AcVertexFormat::UChar4;
+    case MTLVertexFormatUCharNormalized:
+      return AcVertexFormat::UCharNormalized;
+    case MTLVertexFormatUChar2Normalized:
+      return AcVertexFormat::UChar2Normalized;
+    case MTLVertexFormatUChar3Normalized:
+      return AcVertexFormat::UChar3Normalized;
+    case MTLVertexFormatUChar4Normalized:
+      return AcVertexFormat::UChar4Normalized;
+    case MTLVertexFormatChar:
+      return AcVertexFormat::Char;
+    case MTLVertexFormatChar2:
+      return AcVertexFormat::Char2;
+    case MTLVertexFormatChar3:
+      return AcVertexFormat::Char3;
+    case MTLVertexFormatChar4:
+      return AcVertexFormat::Char4;
+    case MTLVertexFormatCharNormalized:
+      return AcVertexFormat::CharNormalized;
+    case MTLVertexFormatChar2Normalized:
+      return AcVertexFormat::Char2Normalized;
+    case MTLVertexFormatChar3Normalized:
+      return AcVertexFormat::Char3Normalized;
+    case MTLVertexFormatChar4Normalized:
+      return AcVertexFormat::Char4Normalized;
+    case MTLVertexFormatUShort:
+      return AcVertexFormat::UShort;
+    case MTLVertexFormatUShort2:
+      return AcVertexFormat::UShort2;
+    case MTLVertexFormatUShort3:
+      return AcVertexFormat::UShort3;
+    case MTLVertexFormatUShort4:
+      return AcVertexFormat::UShort4;
+    case MTLVertexFormatUShortNormalized:
+      return AcVertexFormat::UShortNormalized;
+    case MTLVertexFormatUShort2Normalized:
+      return AcVertexFormat::UShort2Normalized;
+    case MTLVertexFormatUShort3Normalized:
+      return AcVertexFormat::UShort3Normalized;
+    case MTLVertexFormatUShort4Normalized:
+      return AcVertexFormat::UShort4Normalized;
+    case MTLVertexFormatShort:
+      return AcVertexFormat::Short;
+    case MTLVertexFormatShort2:
+      return AcVertexFormat::Short2;
+    case MTLVertexFormatShort3:
+      return AcVertexFormat::Short3;
+    case MTLVertexFormatShort4:
+      return AcVertexFormat::Short4;
+    case MTLVertexFormatShortNormalized:
+      return AcVertexFormat::ShortNormalized;
+    case MTLVertexFormatShort2Normalized:
+      return AcVertexFormat::Short2Normalized;
+    case MTLVertexFormatShort3Normalized:
+      return AcVertexFormat::Short3Normalized;
+    case MTLVertexFormatShort4Normalized:
+      return AcVertexFormat::Short4Normalized;
+    case MTLVertexFormatInt:
+      return AcVertexFormat::Int;
+    case MTLVertexFormatInt2:
+      return AcVertexFormat::Int2;
+    case MTLVertexFormatInt3:
+      return AcVertexFormat::Int3;
+    case MTLVertexFormatInt4:
+      return AcVertexFormat::Int4;
+    case MTLVertexFormatUInt:
+      return AcVertexFormat::UInt;
+    case MTLVertexFormatUInt2:
+      return AcVertexFormat::UInt2;
+    case MTLVertexFormatUInt3:
+      return AcVertexFormat::UInt3;
+    case MTLVertexFormatUInt4:
+      return AcVertexFormat::UInt4;
+    default:
+      return AcVertexFormat::Invalid;
   }
 }
 
@@ -383,6 +663,16 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
   bool Ok       = _ir3Compiler->CompileAirBitcode (static_cast<const uint8_t *> (RawPtr), RawSize, EntryName, nullptr,
                                                    options, Compiled.get (), outError);
   if (!Ok) {
+    std::string ErrMsg = (outError != nullptr) ? *outError : "unknown";
+    NSLog (@"AcAdrenoMetalDevice: shader compile FAIL '%s': %s", EntryName.c_str (), ErrMsg.c_str ());
+    {
+      std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+      std::string                 LogLine = "UMD compile FAIL [" + EntryName + "]: " + ErrMsg;
+      if (LogLine.size () > 200u) {
+        LogLine.resize (200u);
+      }
+      _kmd.Log (LogLine.c_str ());
+    }
     return false;
   }
 
@@ -503,12 +793,12 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 
 - (BOOL)isDepth24Stencil8PixelFormatSupported
 {
-  return NO;
+  return YES;
 }
 
 - (MTLReadWriteTextureTier)readWriteTextureSupport
 {
-  return MTLReadWriteTextureTierNone;
+  return MTLReadWriteTextureTier2;
 }
 
 - (MTLArgumentBuffersTier)argumentBuffersSupport

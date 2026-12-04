@@ -269,10 +269,13 @@ private:
   bool TranslateTerminator (llvm::Instruction *Term, llvm::BasicBlock *Bb, nir_block *NirBb, std::string *OutError);
   bool TranslateCall (llvm::CallBase &Call, std::string *OutError);
   bool TranslateTextureSample (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
+  bool TranslateTextureGather (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
   bool TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
   bool TranslateTextureWrite (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
   bool TranslateTextureSize (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
   bool TranslateAirConvert (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
+  bool TranslateAirPackUnpack (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
+  bool TranslateAirAtomic (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError);
   bool TranslateLoad (llvm::LoadInst &Load, std::string *OutError);
   bool TranslateStore (llvm::StoreInst &Store, std::string *OutError);
   bool TranslateGep (llvm::GetElementPtrInst &Gep, std::string *OutError);
@@ -1474,6 +1477,121 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
 }
 
 bool
+AirToNirTranslator::TranslateTextureGather (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
+{
+  // Signatures:
+  // air.gather_texture_2d.*(tex, samp, <2 x float> uv, i1 off_en, <2 x i32> off, i32 comp, i32 mode)
+  // air.gather_texture_2d_array.*(tex, samp, <2 x float> uv, i32 layer, i1 off_en, <2 x i32> off, i32 comp, i32 mode)
+  // air.gather_texture_cube.*(tex, samp, <3 x float> uv, i32 comp, i32 mode)
+  if (Call.arg_size () < 3u) {
+    SetErr (OutError, "Too few operands for texture gather: " + Name.str ());
+    return false;
+  }
+
+  AcPtrInfo        TexPtr   = ResolvePtr (Call.getArgOperand (0));
+  AcPtrInfo        SampPtr  = ResolvePtr (Call.getArgOperand (1));
+  glsl_sampler_dim Dim      = GLSL_SAMPLER_DIM_2D;
+  bool             IsArray  = false;
+  unsigned         CoordArg = 2u;
+  unsigned         LayerArg = 0u;
+  unsigned         NextArg  = 3u;
+  bool             HasOff   = true;
+
+  if (Name.contains ("texture_2d_array")) {
+    Dim      = GLSL_SAMPLER_DIM_2D;
+    IsArray  = true;
+    LayerArg = 3u;
+    NextArg  = 4u;
+  } else if (Name.contains ("texture_cube_array")) {
+    Dim      = GLSL_SAMPLER_DIM_CUBE;
+    IsArray  = true;
+    LayerArg = 3u;
+    NextArg  = 4u;
+    HasOff   = false;
+  } else if (Name.contains ("texture_cube")) {
+    Dim    = GLSL_SAMPLER_DIM_CUBE;
+    HasOff = false;
+  }
+
+  nir_def *Coord = GetDef (Call.getArgOperand (CoordArg));
+  if (IsArray) {
+    nir_def *Layer = nir_i2f32 (&mB, GetDef (Call.getArgOperand (LayerArg)));
+    if (Coord->num_components == 2u) {
+      Coord = nir_vec3 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), Layer);
+    } else if (Coord->num_components == 3u) {
+      Coord =
+        nir_vec4 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), nir_channel (&mB, Coord, 2u), Layer);
+    }
+  }
+
+  nir_def *OffsetDef = nullptr;
+  unsigned CompArg   = NextArg;
+  if (HasOff) {
+    if (NextArg + 1u < Call.arg_size ()) {
+      if (auto *OffEn = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (NextArg))) {
+        if (!OffEn->isZero ()) {
+          OffsetDef = GetDef (Call.getArgOperand (NextArg + 1u));
+        }
+      }
+    }
+    CompArg = NextArg + 2u;
+  }
+
+  unsigned Component = 0u;
+  if (CompArg < Call.arg_size ()) {
+    if (auto *CompCi = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (CompArg))) {
+      Component = static_cast<unsigned> (CompCi->getZExtValue () & 3u);
+    }
+  }
+
+  unsigned       NumSrcs = 1u + ((OffsetDef != nullptr) ? 1u : 0u);
+  nir_tex_instr *Tex     = nir_tex_instr_create (mSh, NumSrcs);
+  Tex->op                = nir_texop_tg4;
+  Tex->sampler_dim       = Dim;
+  Tex->is_array          = IsArray;
+  Tex->coord_components  = Coord->num_components;
+  Tex->component         = Component;
+  Tex->texture_index     = TexPtr.Slot;
+  Tex->sampler_index     = SampPtr.Slot;
+
+  llvm::Type *ColorTy = Call.getType ();
+  if (auto *RetSt = llvm::dyn_cast<llvm::StructType> (ColorTy)) {
+    ColorTy = RetSt->getElementType (0);
+  }
+  unsigned DstBits = LlvmScalarBitSize (ColorTy);
+  if (Name.contains (".v4i") || Name.contains (".v4s")) {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_int | DstBits);
+  } else if (Name.contains (".v4u")) {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_uint | DstBits);
+  } else {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_float | DstBits);
+  }
+
+  unsigned S    = 0u;
+  Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_coord, Coord);
+  if (OffsetDef != nullptr) {
+    Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_offset, OffsetDef);
+  }
+
+  nir_def_init (&Tex->instr, &Tex->def, 4u, DstBits);
+  nir_builder_instr_insert (&mB, &Tex->instr);
+
+  nir_def *ColorDef = ResizeVec (&Tex->def, LlvmNumComponents (ColorTy));
+  if (auto *RetSt = llvm::dyn_cast<llvm::StructType> (Call.getType ())) {
+    AcNirVal Agg;
+    Agg.Fields.push_back (AcNirVal::FromDef (ColorDef));
+    for (unsigned i = 1u; i < RetSt->getNumElements (); ++i) {
+      Agg.Fields.push_back (
+        AcNirVal::FromDef (nir_imm_intN_t (&mB, 1u, LlvmScalarBitSize (RetSt->getElementType (i)))));
+    }
+    mValues[&Call] = std::move (Agg);
+  } else {
+    mValues[&Call] = AcNirVal::FromDef (ColorDef);
+  }
+  return true;
+}
+
+bool
 AirToNirTranslator::TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
 {
   if (Call.arg_size () < 2u) {
@@ -1481,32 +1599,111 @@ AirToNirTranslator::TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef 
     return false;
   }
   AcPtrInfo TexPtr = ResolvePtr (Call.getArgOperand (0));
-  nir_def  *Coord  = GetDef (Call.getArgOperand (1));
+
+  // AIR 2.9 inserts a read_sampler pointer at arg 1:
+  //   air.read_texture_2d.*(tex, read_samp, <2 x i32> coord, <2 x i32> offset, i32 lod, i32 lod_mode)
+  // Older AIR omits read_sampler:
+  //   air.read_texture_2d.*(tex, <2 x i32> coord, i32 lod)
+  bool     HasReadSamp = (Call.arg_size () >= 3u) && Call.getArgOperand (1)->getType ()->isPointerTy ();
+  unsigned CoordIdx    = HasReadSamp ? 2u : 1u;
+
+  glsl_sampler_dim Dim     = GLSL_SAMPLER_DIM_2D;
+  bool             IsArray = false;
+  bool             IsMs    = false;
+  if (Name.contains ("texture_1d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_1D;
+    IsArray = true;
+  } else if (Name.contains ("texture_1d_buffer") || Name.contains ("texture_buffer")) {
+    Dim = GLSL_SAMPLER_DIM_BUF;
+  } else if (Name.contains ("texture_1d")) {
+    Dim = GLSL_SAMPLER_DIM_1D;
+  } else if (Name.contains ("texture_2d_ms_array")) {
+    Dim     = GLSL_SAMPLER_DIM_MS;
+    IsArray = true;
+    IsMs    = true;
+  } else if (Name.contains ("texture_2d_ms")) {
+    Dim  = GLSL_SAMPLER_DIM_MS;
+    IsMs = true;
+  } else if (Name.contains ("texture_2d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_2D;
+    IsArray = true;
+  } else if (Name.contains ("texture_3d")) {
+    Dim = GLSL_SAMPLER_DIM_3D;
+  }
+
+  nir_def *Coord = GetDef (Call.getArgOperand (CoordIdx));
   if (Coord->bit_size != 32u) {
     Coord = nir_u2u32 (&mB, Coord);
   }
-  nir_def *Lod = (Call.arg_size () >= 3u && Call.getArgOperand (2)->getType ()->isIntegerTy ())
-                   ? GetDef (Call.getArgOperand (2))
-                   : nir_imm_int (&mB, 0);
-  if (Lod->bit_size != 32u) {
-    Lod = nir_u2u32 (&mB, Lod);
+
+  unsigned NextIdx = CoordIdx + 1u;
+  if (IsArray && (NextIdx < Call.arg_size ())) {
+    nir_def *Layer = GetDef (Call.getArgOperand (NextIdx++));
+    if (Layer->bit_size != 32u) {
+      Layer = nir_u2u32 (&mB, Layer);
+    }
+    if (Coord->num_components == 1u) {
+      Coord = nir_vec2 (&mB, Coord, Layer);
+    } else if (Coord->num_components == 2u) {
+      Coord = nir_vec3 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), Layer);
+    }
   }
 
-  nir_tex_instr *Tex    = nir_tex_instr_create (mSh, 2u);
-  Tex->op               = nir_texop_txf;
-  Tex->sampler_dim      = Name.contains ("1d") ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
-  Tex->coord_components = Coord->num_components;
-  Tex->texture_index    = TexPtr.Slot;
-  Tex->sampler_index    = TexPtr.Slot;
+  nir_def *MsIndex = nullptr;
+  if (IsMs && (NextIdx < Call.arg_size ())) {
+    MsIndex = GetDef (Call.getArgOperand (NextIdx++));
+    if (MsIndex->bit_size != 32u) {
+      MsIndex = nir_u2u32 (&mB, MsIndex);
+    }
+  }
+
+  // Skip optional offset argument present in AIR 2.9 read_sampler form.
+  if (HasReadSamp && (NextIdx < Call.arg_size ()) && !IsMs) {
+    NextIdx++;
+  }
+
+  nir_def *Lod = nullptr;
+  if (!IsMs && (Dim != GLSL_SAMPLER_DIM_BUF)) {
+    if ((NextIdx < Call.arg_size ()) && Call.getArgOperand (NextIdx)->getType ()->isIntegerTy ()) {
+      Lod = GetDef (Call.getArgOperand (NextIdx));
+      if (Lod->bit_size != 32u) {
+        Lod = nir_u2u32 (&mB, Lod);
+      }
+    } else {
+      Lod = nir_imm_int (&mB, 0);
+    }
+  }
+
+  unsigned       NumSrcs = 1u + ((Lod != nullptr) ? 1u : 0u) + ((MsIndex != nullptr) ? 1u : 0u);
+  nir_tex_instr *Tex     = nir_tex_instr_create (mSh, NumSrcs);
+  Tex->op                = IsMs ? nir_texop_txf_ms : nir_texop_txf;
+  Tex->sampler_dim       = Dim;
+  Tex->is_array          = IsArray;
+  Tex->coord_components  = Coord->num_components;
+  Tex->texture_index     = TexPtr.Slot;
+  Tex->sampler_index     = TexPtr.Slot;
 
   llvm::Type *ColorTy = Call.getType ();
   if (auto *RetSt = llvm::dyn_cast<llvm::StructType> (ColorTy)) {
     ColorTy = RetSt->getElementType (0);
   }
   unsigned DstBits = LlvmScalarBitSize (ColorTy);
-  Tex->dest_type   = static_cast<nir_alu_type> (nir_type_float | DstBits);
-  Tex->src[0]      = nir_tex_src_for_ssa (nir_tex_src_coord, Coord);
-  Tex->src[1]      = nir_tex_src_for_ssa (nir_tex_src_lod, Lod);
+  if (Name.contains (".v4i") || Name.contains (".v4s") || Name.contains (".s.")) {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_int | DstBits);
+  } else if (Name.contains (".v4u") || Name.contains (".u.")) {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_uint | DstBits);
+  } else {
+    Tex->dest_type = static_cast<nir_alu_type> (nir_type_float | DstBits);
+  }
+
+  unsigned S    = 0u;
+  Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_coord, Coord);
+  if (MsIndex != nullptr) {
+    Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_ms_index, MsIndex);
+  }
+  if (Lod != nullptr) {
+    Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_lod, Lod);
+  }
 
   nir_def_init (&Tex->instr, &Tex->def, 4u, DstBits);
   nir_builder_instr_insert (&mB, &Tex->instr);
@@ -1529,27 +1726,76 @@ AirToNirTranslator::TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef 
 bool
 AirToNirTranslator::TranslateTextureWrite (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
 {
+  // Signatures:
+  // air.write_texture_1d.*(tex, i32 coord, <4 x T> color, i32 lod)
+  // air.write_texture_1d_array.*(tex, i32 coord, i32 layer, <4 x T> color, i32 lod)
   // air.write_texture_2d.*(tex, <2 x i32> coord, <4 x T> color, i32 lod)
+  // air.write_texture_2d_array.*(tex, <2 x i32> coord, i32 layer, <4 x T> color, i32 lod)
+  // air.write_texture_3d.*(tex, <3 x i32> coord, <4 x T> color, i32 lod)
   if (Call.arg_size () < 3u) {
     SetErr (OutError, "Too few operands for texture write: " + Name.str ());
     return false;
   }
-  AcPtrInfo TexPtr = ResolvePtr (Call.getArgOperand (0));
-  nir_def  *Coord  = GetDef (Call.getArgOperand (1));
+  AcPtrInfo        TexPtr  = ResolvePtr (Call.getArgOperand (0));
+  glsl_sampler_dim Dim     = GLSL_SAMPLER_DIM_2D;
+  bool             IsArray = false;
+  if (Name.contains ("texture_1d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_1D;
+    IsArray = true;
+  } else if (Name.contains ("texture_1d")) {
+    Dim = GLSL_SAMPLER_DIM_1D;
+  } else if (Name.contains ("texture_2d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_2D;
+    IsArray = true;
+  } else if (Name.contains ("texture_3d")) {
+    Dim = GLSL_SAMPLER_DIM_3D;
+  }
+
+  nir_def *Coord = GetDef (Call.getArgOperand (1));
   if (Coord->bit_size != 32u) {
     Coord = nir_u2u32 (&mB, Coord);
   }
+  unsigned ColorArg = 2u;
+  if (IsArray && (Call.arg_size () >= 4u)) {
+    nir_def *Layer = GetDef (Call.getArgOperand (2));
+    if (Layer->bit_size != 32u) {
+      Layer = nir_u2u32 (&mB, Layer);
+    }
+    if (Coord->num_components == 1u) {
+      Coord = nir_vec2 (&mB, Coord, Layer);
+    } else if (Coord->num_components == 2u) {
+      Coord = nir_vec3 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), Layer);
+    }
+    ColorArg = 3u;
+  }
   nir_def *Coord4 = ResizeVec (Coord, 4u);
-  nir_def *Color  = ResizeVec (GetDef (Call.getArgOperand (2)), 4u);
-  if (Color->bit_size == 16u) {
-    Color = nir_f2f32 (&mB, Color);
+  nir_def *Color  = ResizeVec (GetDef (Call.getArgOperand (ColorArg)), 4u);
+
+  nir_alu_type SrcType = nir_type_float32;
+  pipe_format  Fmt     = PIPE_FORMAT_R8G8B8A8_UNORM;
+  if (Name.contains (".v4i") || Name.contains (".v4s") || Name.contains (".s.")) {
+    SrcType = nir_type_int32;
+    Fmt     = PIPE_FORMAT_R32G32B32A32_SINT;
+    if (Color->bit_size != 32u) {
+      Color = nir_i2i32 (&mB, Color);
+    }
+  } else if (Name.contains (".v4u") || Name.contains (".u.")) {
+    SrcType = nir_type_uint32;
+    Fmt     = PIPE_FORMAT_R32G32B32A32_UINT;
+    if (Color->bit_size != 32u) {
+      Color = nir_u2u32 (&mB, Color);
+    }
+  } else {
+    if (Color->bit_size == 16u) {
+      Color = nir_f2f32 (&mB, Color);
+    }
   }
 
   _nir_image_store_indices Idx = {};
-  Idx.image_dim                = GLSL_SAMPLER_DIM_2D;
-  Idx.image_array              = false;
-  Idx.format                   = PIPE_FORMAT_R8G8B8A8_UNORM;
-  Idx.src_type                 = nir_type_float32;
+  Idx.image_dim                = Dim;
+  Idx.image_array              = IsArray;
+  Idx.format                   = Fmt;
+  Idx.src_type                 = SrcType;
   _nir_build_image_store (&mB, nir_imm_int (&mB, TexPtr.Slot), Coord4, nir_imm_int (&mB, 0), Color,
                           nir_imm_int (&mB, 0), Idx);
   return true;
@@ -1562,24 +1808,323 @@ AirToNirTranslator::TranslateTextureSize (llvm::CallBase &Call, llvm::StringRef 
     SetErr (OutError, "Too few operands for texture size: " + Name.str ());
     return false;
   }
-  AcPtrInfo      TexPtr = ResolvePtr (Call.getArgOperand (0));
-  nir_def       *Lod    = (Call.arg_size () >= 2u) ? GetDef (Call.getArgOperand (1)) : nir_imm_int (&mB, 0);
-  nir_tex_instr *Tex    = nir_tex_instr_create (mSh, 1u);
-  Tex->op               = nir_texop_txs;
-  Tex->sampler_dim      = Name.contains ("1d") ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
-  Tex->texture_index    = TexPtr.Slot;
-  Tex->dest_type        = nir_type_uint32;
-  Tex->src[0]           = nir_tex_src_for_ssa (nir_tex_src_lod, Lod);
-  nir_def_init (&Tex->instr, &Tex->def, 2u, 32u);
+  AcPtrInfo        TexPtr  = ResolvePtr (Call.getArgOperand (0));
+  glsl_sampler_dim Dim     = GLSL_SAMPLER_DIM_2D;
+  bool             IsArray = false;
+  if (Name.contains ("texture_1d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_1D;
+    IsArray = true;
+  } else if (Name.contains ("texture_1d_buffer") || Name.contains ("texture_buffer")) {
+    Dim = GLSL_SAMPLER_DIM_BUF;
+  } else if (Name.contains ("texture_1d")) {
+    Dim = GLSL_SAMPLER_DIM_1D;
+  } else if (Name.contains ("texture_2d_ms_array")) {
+    Dim     = GLSL_SAMPLER_DIM_MS;
+    IsArray = true;
+  } else if (Name.contains ("texture_2d_ms")) {
+    Dim = GLSL_SAMPLER_DIM_MS;
+  } else if (Name.contains ("texture_2d_array")) {
+    Dim     = GLSL_SAMPLER_DIM_2D;
+    IsArray = true;
+  } else if (Name.contains ("texture_3d")) {
+    Dim = GLSL_SAMPLER_DIM_3D;
+  } else if (Name.contains ("texture_cube_array")) {
+    Dim     = GLSL_SAMPLER_DIM_CUBE;
+    IsArray = true;
+  } else if (Name.contains ("texture_cube")) {
+    Dim = GLSL_SAMPLER_DIM_CUBE;
+  }
+
+  if (Name.starts_with ("air.get_num_mip_levels_")) {
+    nir_tex_instr *Tex = nir_tex_instr_create (mSh, 0u);
+    Tex->op            = nir_texop_query_levels;
+    Tex->sampler_dim   = Dim;
+    Tex->is_array      = IsArray;
+    Tex->texture_index = TexPtr.Slot;
+    Tex->dest_type     = nir_type_uint32;
+    nir_def_init (&Tex->instr, &Tex->def, 1u, 32u);
+    nir_builder_instr_insert (&mB, &Tex->instr);
+    nir_def *Res  = &Tex->def;
+    unsigned Bits = LlvmScalarBitSize (Call.getType ());
+    if (Bits != 32u) {
+      Res = nir_u2uN (&mB, Res, Bits);
+    }
+    mValues[&Call] = AcNirVal::FromDef (Res);
+    return true;
+  }
+
+  unsigned NumComps = 2u;
+  if ((Dim == GLSL_SAMPLER_DIM_1D) || (Dim == GLSL_SAMPLER_DIM_BUF)) {
+    NumComps = IsArray ? 2u : 1u;
+  } else if (Dim == GLSL_SAMPLER_DIM_3D) {
+    NumComps = 3u;
+  } else if (IsArray) {
+    NumComps = 3u;
+  }
+
+  bool     HasLod = (Dim != GLSL_SAMPLER_DIM_BUF) && (Dim != GLSL_SAMPLER_DIM_MS);
+  nir_def *Lod    = nullptr;
+  if (HasLod) {
+    Lod = (Call.arg_size () >= 2u) ? GetDef (Call.getArgOperand (1)) : nir_imm_int (&mB, 0);
+    if (Lod->bit_size != 32u) {
+      Lod = nir_u2u32 (&mB, Lod);
+    }
+  }
+
+  nir_tex_instr *Tex = nir_tex_instr_create (mSh, HasLod ? 1u : 0u);
+  Tex->op            = nir_texop_txs;
+  Tex->sampler_dim   = Dim;
+  Tex->is_array      = IsArray;
+  Tex->texture_index = TexPtr.Slot;
+  Tex->dest_type     = nir_type_uint32;
+  if (HasLod) {
+    Tex->src[0] = nir_tex_src_for_ssa (nir_tex_src_lod, Lod);
+  }
+  nir_def_init (&Tex->instr, &Tex->def, NumComps, 32u);
   nir_builder_instr_insert (&mB, &Tex->instr);
 
-  unsigned Chan = Name.contains ("height") ? 1u : 0u;
-  nir_def *Dim  = nir_channel (&mB, &Tex->def, Chan);
-  unsigned Bits = LlvmScalarBitSize (Call.getType ());
-  if (Bits != 32u) {
-    Dim = nir_u2uN (&mB, Dim, Bits);
+  unsigned Chan = 0u;
+  if (Name.contains ("height")) {
+    Chan = 1u;
+  } else if (Name.contains ("depth")) {
+    Chan = 2u;
+  } else if (Name.contains ("array_size")) {
+    Chan = (Dim == GLSL_SAMPLER_DIM_1D) ? 1u : 2u;
   }
-  mValues[&Call] = AcNirVal::FromDef (Dim);
+  if (Chan >= NumComps) {
+    Chan = NumComps - 1u;
+  }
+  nir_def *DimVal = (NumComps == 1u) ? &Tex->def : nir_channel (&mB, &Tex->def, Chan);
+  unsigned Bits   = LlvmScalarBitSize (Call.getType ());
+  if (Bits != 32u) {
+    DimVal = nir_u2uN (&mB, DimVal, Bits);
+  }
+  mValues[&Call] = AcNirVal::FromDef (DimVal);
+  return true;
+}
+
+bool
+AirToNirTranslator::TranslateAirPackUnpack (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
+{
+  if (Call.arg_size () < 1u) {
+    SetErr (OutError, "Too few operands for pack/unpack: " + Name.str ());
+    return false;
+  }
+
+  nir_def *Src = GetDef (Call.getArgOperand (0));
+  if (Name.starts_with ("air.unpack.")) {
+    unsigned DstBits = LlvmScalarBitSize (Call.getType ());
+    if (Src->bit_size != 32u) {
+      Src = nir_u2u32 (&mB, Src);
+    }
+    if (Name.contains ("unorm4x8")) {
+      nir_def *Inv = nir_imm_floatN_t (&mB, 1.0 / 255.0, DstBits);
+      nir_def *C[4];
+      for (unsigned i = 0; i < 4u; ++i) {
+        nir_def *Byte = nir_iand_imm (&mB, nir_ushr_imm (&mB, Src, i * 8u), 0xFFu);
+        C[i]          = nir_fmul (&mB, nir_u2fN (&mB, Byte, DstBits), Inv);
+      }
+      mValues[&Call] = AcNirVal::FromDef (nir_vec4 (&mB, C[0], C[1], C[2], C[3]));
+      return true;
+    }
+    if (Name.contains ("snorm4x8")) {
+      nir_def *Inv    = nir_imm_floatN_t (&mB, 1.0 / 127.0, DstBits);
+      nir_def *NegOne = nir_imm_floatN_t (&mB, -1.0, DstBits);
+      nir_def *C[4];
+      for (unsigned i = 0; i < 4u; ++i) {
+        nir_def *SByte = nir_ishr_imm (&mB, nir_ishl_imm (&mB, Src, 24u - i * 8u), 24u);
+        C[i]           = nir_fmax (&mB, nir_fmul (&mB, nir_i2fN (&mB, SByte, DstBits), Inv), NegOne);
+      }
+      mValues[&Call] = AcNirVal::FromDef (nir_vec4 (&mB, C[0], C[1], C[2], C[3]));
+      return true;
+    }
+    if (Name.contains ("unorm2x16")) {
+      nir_def *Inv   = nir_imm_floatN_t (&mB, 1.0 / 65535.0, DstBits);
+      nir_def *Lo    = nir_fmul (&mB, nir_u2fN (&mB, nir_iand_imm (&mB, Src, 0xFFFFu), DstBits), Inv);
+      nir_def *Hi    = nir_fmul (&mB, nir_u2fN (&mB, nir_ushr_imm (&mB, Src, 16u), DstBits), Inv);
+      mValues[&Call] = AcNirVal::FromDef (nir_vec2 (&mB, Lo, Hi));
+      return true;
+    }
+    if (Name.contains ("snorm2x16")) {
+      nir_def *Inv    = nir_imm_floatN_t (&mB, 1.0 / 32767.0, DstBits);
+      nir_def *NegOne = nir_imm_floatN_t (&mB, -1.0, DstBits);
+      nir_def *LoS    = nir_ishr_imm (&mB, nir_ishl_imm (&mB, Src, 16u), 16u);
+      nir_def *HiS    = nir_ishr_imm (&mB, Src, 16u);
+      nir_def *Lo     = nir_fmax (&mB, nir_fmul (&mB, nir_i2fN (&mB, LoS, DstBits), Inv), NegOne);
+      nir_def *Hi     = nir_fmax (&mB, nir_fmul (&mB, nir_i2fN (&mB, HiS, DstBits), Inv), NegOne);
+      mValues[&Call]  = AcNirVal::FromDef (nir_vec2 (&mB, Lo, Hi));
+      return true;
+    }
+  } else if (Name.starts_with ("air.pack.")) {
+    nir_def *SrcF = (Src->bit_size == 32u) ? Src : nir_f2f32 (&mB, Src);
+    if (Name.contains ("unorm4x8")) {
+      nir_def *Clamped = nir_fsat (&mB, SrcF);
+      nir_def *Scaled  = nir_fround_even (&mB, nir_fmul_imm (&mB, Clamped, 255.0));
+      nir_def *U       = nir_f2u32 (&mB, Scaled);
+      nir_def *Packed  = nir_iand_imm (&mB, nir_channel (&mB, U, 0u), 0xFFu);
+      for (unsigned i = 1u; i < std::min<unsigned> (U->num_components, 4u); ++i) {
+        Packed = nir_ior (&mB, Packed, nir_ishl_imm (&mB, nir_iand_imm (&mB, nir_channel (&mB, U, i), 0xFFu), i * 8u));
+      }
+      mValues[&Call] = AcNirVal::FromDef (Packed);
+      return true;
+    }
+    if (Name.contains ("snorm4x8")) {
+      nir_def *Clamped = nir_fmin (&mB, nir_fmax (&mB, SrcF, nir_imm_float (&mB, -1.0f)), nir_imm_float (&mB, 1.0f));
+      nir_def *Scaled  = nir_fround_even (&mB, nir_fmul_imm (&mB, Clamped, 127.0));
+      nir_def *S       = nir_f2i32 (&mB, Scaled);
+      nir_def *Packed  = nir_iand_imm (&mB, nir_channel (&mB, S, 0u), 0xFFu);
+      for (unsigned i = 1u; i < std::min<unsigned> (S->num_components, 4u); ++i) {
+        Packed = nir_ior (&mB, Packed, nir_ishl_imm (&mB, nir_iand_imm (&mB, nir_channel (&mB, S, i), 0xFFu), i * 8u));
+      }
+      mValues[&Call] = AcNirVal::FromDef (Packed);
+      return true;
+    }
+    if (Name.contains ("unorm2x16")) {
+      nir_def *Clamped = nir_fsat (&mB, SrcF);
+      nir_def *Scaled  = nir_fround_even (&mB, nir_fmul_imm (&mB, Clamped, 65535.0));
+      nir_def *U       = nir_f2u32 (&mB, Scaled);
+      nir_def *Lo      = nir_iand_imm (&mB, nir_channel (&mB, U, 0u), 0xFFFFu);
+      nir_def *Hi      = nir_ishl_imm (&mB, nir_iand_imm (&mB, nir_channel (&mB, U, 1u), 0xFFFFu), 16u);
+      mValues[&Call]   = AcNirVal::FromDef (nir_ior (&mB, Lo, Hi));
+      return true;
+    }
+    if (Name.contains ("snorm2x16")) {
+      nir_def *Clamped = nir_fmin (&mB, nir_fmax (&mB, SrcF, nir_imm_float (&mB, -1.0f)), nir_imm_float (&mB, 1.0f));
+      nir_def *Scaled  = nir_fround_even (&mB, nir_fmul_imm (&mB, Clamped, 32767.0));
+      nir_def *S       = nir_f2i32 (&mB, Scaled);
+      nir_def *Lo      = nir_iand_imm (&mB, nir_channel (&mB, S, 0u), 0xFFFFu);
+      nir_def *Hi      = nir_ishl_imm (&mB, nir_iand_imm (&mB, nir_channel (&mB, S, 1u), 0xFFFFu), 16u);
+      mValues[&Call]   = AcNirVal::FromDef (nir_ior (&mB, Lo, Hi));
+      return true;
+    }
+  }
+
+  SetErr (OutError, "Unsupported pack/unpack intrinsic: " + Name.str ());
+  return false;
+}
+
+bool
+AirToNirTranslator::TranslateAirAtomic (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
+{
+  // Patterns:
+  //   air.atomic.global.store.i32(ptr, val, order, scope, ...)
+  //   air.atomic.local.store.i32(ptr, val, order, scope, ...)
+  //   air.atomic.{global,local}.load.i32(ptr, order, scope, ...)
+  //   air.atomic.{global,local}.{add,sub,min,max,and,or,xor,xchg}.{u,s,f}.i32(ptr, val, order, scope, ...)
+  //   air.atomic.{global,local}.cmpxchg.weak.*(ptr, expected_ptr, desired, ...)
+  if (Call.arg_size () < 1u) {
+    SetErr (OutError, "Too few operands for atomic intrinsic: " + Name.str ());
+    return false;
+  }
+
+  AcPtrInfo Ptr     = ResolvePtr (Call.getArgOperand (0));
+  bool      IsLocal = Name.starts_with ("air.atomic.local.") || (Ptr.Space == AcPtrSpace::Shared32);
+
+  llvm::StringRef Rest = Name;
+  if (Rest.starts_with ("air.atomic.global.")) {
+    Rest = Rest.drop_front (18u);
+  } else if (Rest.starts_with ("air.atomic.local.")) {
+    Rest = Rest.drop_front (17u);
+  } else if (Rest.starts_with ("air.atomic.")) {
+    Rest = Rest.drop_front (11u);
+  }
+  llvm::StringRef OpName = Rest.split ('.').first;
+
+  if (OpName == "store") {
+    nir_def *Val = GetDef (Call.getArgOperand (1));
+    if ((Val->bit_size == 32u) && (Ptr.Space == AcPtrSpace::Shared32 || Ptr.Space == AcPtrSpace::Global64)) {
+      if (IsLocal) {
+        _nir_shared_atomic_indices Idx = {};
+        Idx.atomic_op                  = nir_atomic_op_xchg;
+        (void)_nir_build_shared_atomic (&mB, 32u, Ptr.OffsetDef, Val, Idx);
+      } else {
+        _nir_global_atomic_indices Idx = {};
+        Idx.atomic_op                  = nir_atomic_op_xchg;
+        (void)_nir_build_global_atomic (&mB, 32u, Ptr.OffsetDef, Val, Idx);
+      }
+    } else {
+      StoreScalarOrVecToPtr (Ptr, Val, 0u, std::max<uint32_t> (4u, Val->bit_size / 8u));
+    }
+    return true;
+  }
+
+  if (OpName == "load") {
+    unsigned Bits  = LlvmScalarBitSize (Call.getType ());
+    nir_def *Res   = LoadScalarOrVecFromPtr (Ptr, 1u, Bits, 0u, std::max<uint32_t> (4u, Bits / 8u));
+    mValues[&Call] = AcNirVal::FromDef (Res);
+    return true;
+  }
+
+  if (OpName == "cmpxchg") {
+    // AIR signature: i1 @air.atomic.{global,local}.cmpxchg.{weak,strong}.i32(ptr obj, ptr expected, i32 desired, ...)
+    AcPtrInfo ExpPtr  = ResolvePtr (Call.getArgOperand (1));
+    nir_def  *Desired = GetDef (Call.getArgOperand (2));
+    unsigned  Bits    = Desired->bit_size;
+    nir_def  *ExpVal  = LoadScalarOrVecFromPtr (ExpPtr, 1u, Bits, 0u, std::max<uint32_t> (4u, Bits / 8u));
+    nir_def  *OldVal  = nullptr;
+    if (IsLocal) {
+      _nir_shared_atomic_swap_indices Idx = {};
+      Idx.atomic_op                       = nir_atomic_op_cmpxchg;
+      OldVal = _nir_build_shared_atomic_swap (&mB, Bits, Ptr.OffsetDef, ExpVal, Desired, Idx);
+    } else {
+      _nir_global_atomic_swap_indices Idx = {};
+      Idx.atomic_op                       = nir_atomic_op_cmpxchg;
+      OldVal = _nir_build_global_atomic_swap (&mB, Bits, Ptr.OffsetDef, ExpVal, Desired, Idx);
+    }
+    nir_def *Success = nir_ieq (&mB, OldVal, ExpVal);
+    // Update *expected with old value on failure (always storing OldVal is valid when Success ? ExpVal : OldVal).
+    StoreScalarOrVecToPtr (ExpPtr, OldVal, 0u, std::max<uint32_t> (4u, Bits / 8u));
+    if (Call.getType ()->isIntegerTy (1u)) {
+      mValues[&Call] = AcNirVal::FromDef (Success);
+    } else if (!Call.getType ()->isVoidTy ()) {
+      mValues[&Call] = AcNirVal::FromDef (OldVal);
+    }
+    return true;
+  }
+
+  nir_atomic_op AtomicOp = nir_atomic_op_iadd;
+  bool          Negate   = false;
+  if (OpName == "add" || OpName == "fetch_add") {
+    AtomicOp = Rest.contains (".f.") ? nir_atomic_op_fadd : nir_atomic_op_iadd;
+  } else if (OpName == "sub" || OpName == "fetch_sub") {
+    AtomicOp = nir_atomic_op_iadd;
+    Negate   = true;
+  } else if (OpName == "min" || OpName == "fetch_min") {
+    AtomicOp =
+      Rest.contains (".s.") ? nir_atomic_op_imin : (Rest.contains (".f.") ? nir_atomic_op_fmin : nir_atomic_op_umin);
+  } else if (OpName == "max" || OpName == "fetch_max") {
+    AtomicOp =
+      Rest.contains (".s.") ? nir_atomic_op_imax : (Rest.contains (".f.") ? nir_atomic_op_fmax : nir_atomic_op_umax);
+  } else if (OpName == "and" || OpName == "fetch_and") {
+    AtomicOp = nir_atomic_op_iand;
+  } else if (OpName == "or" || OpName == "fetch_or") {
+    AtomicOp = nir_atomic_op_ior;
+  } else if (OpName == "xor" || OpName == "fetch_xor") {
+    AtomicOp = nir_atomic_op_ixor;
+  } else if (OpName == "xchg" || OpName == "exchange") {
+    AtomicOp = nir_atomic_op_xchg;
+  } else {
+    SetErr (OutError, "Unsupported atomic intrinsic: " + Name.str ());
+    return false;
+  }
+
+  nir_def *Val = GetDef (Call.getArgOperand (1));
+  if (Negate) {
+    Val = nir_ineg (&mB, Val);
+  }
+  nir_def *Res = nullptr;
+  if (IsLocal) {
+    _nir_shared_atomic_indices Idx = {};
+    Idx.atomic_op                  = AtomicOp;
+    Res                            = _nir_build_shared_atomic (&mB, Val->bit_size, Ptr.OffsetDef, Val, Idx);
+  } else {
+    _nir_global_atomic_indices Idx = {};
+    Idx.atomic_op                  = AtomicOp;
+    Res                            = _nir_build_global_atomic (&mB, Val->bit_size, Ptr.OffsetDef, Val, Idx);
+  }
+  if (!Call.getType ()->isVoidTy ()) {
+    mValues[&Call] = AcNirVal::FromDef (Res);
+  }
   return true;
 }
 
@@ -1600,8 +2145,24 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
   }
 
   // Texture operations.
+  if (Name == "air.get_read_sampler") {
+    AcPtrInfo Pi;
+    Pi.Space       = AcPtrSpace::Sampler;
+    Pi.Slot        = 0u;
+    mPtrs[&Call]   = Pi;
+    mValues[&Call] = AcNirVal::FromDef (nir_imm_int (&mB, 0));
+    return true;
+  }
+  if (Name.starts_with ("air.is_null_texture_")) {
+    AcPtrInfo TexPtr = ResolvePtr (Call.getArgOperand (0));
+    mValues[&Call]   = AcNirVal::FromDef (nir_imm_bool (&mB, TexPtr.Space != AcPtrSpace::Texture));
+    return true;
+  }
   if (Name.starts_with ("air.sample_texture_")) {
     return TranslateTextureSample (Call, Name, OutError);
+  }
+  if (Name.starts_with ("air.gather_texture_")) {
+    return TranslateTextureGather (Call, Name, OutError);
   }
   if (Name.starts_with ("air.read_texture_")) {
     return TranslateTextureRead (Call, Name, OutError);
@@ -1609,13 +2170,21 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
   if (Name.starts_with ("air.write_texture_")) {
     return TranslateTextureWrite (Call, Name, OutError);
   }
-  if (Name.starts_with ("air.get_width_texture") || Name.starts_with ("air.get_height_texture")) {
+  if (Name.starts_with ("air.get_width_texture") || Name.starts_with ("air.get_height_texture") ||
+      Name.starts_with ("air.get_depth_texture") || Name.starts_with ("air.get_array_size_texture") ||
+      Name.starts_with ("air.get_num_mip_levels_texture")) {
     return TranslateTextureSize (Call, Name, OutError);
   }
 
-  // Conversions.
+  // Conversions, pack/unpack, and atomics.
   if (Name.starts_with ("air.convert.")) {
     return TranslateAirConvert (Call, Name, OutError);
+  }
+  if (Name.starts_with ("air.unpack.") || Name.starts_with ("air.pack.")) {
+    return TranslateAirPackUnpack (Call, Name, OutError);
+  }
+  if (Name.starts_with ("air.atomic.")) {
+    return TranslateAirAtomic (Call, Name, OutError);
   }
 
   // Fragment discard & workgroup barrier.
@@ -1672,10 +2241,16 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     return true;
   }
   if (DotBase == "clamp") {
-    nir_def *X     = GetDef (Call.getArgOperand (0));
-    nir_def *Lo    = GetDef (Call.getArgOperand (1));
-    nir_def *Hi    = GetDef (Call.getArgOperand (2));
-    mValues[&Call] = AcNirVal::FromDef (nir_fmin (&mB, nir_fmax (&mB, X, Lo), Hi));
+    nir_def *X  = GetDef (Call.getArgOperand (0));
+    nir_def *Lo = GetDef (Call.getArgOperand (1));
+    nir_def *Hi = GetDef (Call.getArgOperand (2));
+    if (Op.contains (".s.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_imin (&mB, nir_imax (&mB, X, Lo), Hi));
+    } else if (Op.contains (".u.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_umin (&mB, nir_umax (&mB, X, Lo), Hi));
+    } else {
+      mValues[&Call] = AcNirVal::FromDef (nir_fmin (&mB, nir_fmax (&mB, X, Lo), Hi));
+    }
     return true;
   }
   if (DotBase == "saturate") {
@@ -1753,6 +2328,20 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
       AcNirVal::FromDef (nir_fpow (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
   }
+  if (DotBase == "ldexp") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *Exp   = GetDef (Call.getArgOperand (1));
+    nir_def *Scale = nir_fexp2 (&mB, nir_i2fN (&mB, Exp, X->bit_size));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul (&mB, X, Scale));
+    return true;
+  }
+  if (DotBase == "fmod") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *Y     = GetDef (Call.getArgOperand (1));
+    nir_def *Q     = nir_ftrunc (&mB, nir_fdiv (&mB, X, Y));
+    mValues[&Call] = AcNirVal::FromDef (nir_fsub (&mB, X, nir_fmul (&mB, Y, Q)));
+    return true;
+  }
   if (DotBase == "fract") {
     mValues[&Call] = AcNirVal::FromDef (nir_ffract (&mB, GetDef (Call.getArgOperand (0))));
     return true;
@@ -1811,12 +2400,12 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
       AcNirVal::FromDef (nir_imin (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
   }
-  if (DotBase == "umax") {
+  if ((DotBase == "umax") || (DotBase == "max" && Op.contains (".u."))) {
     mValues[&Call] =
       AcNirVal::FromDef (nir_umax (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
   }
-  if (DotBase == "umin") {
+  if ((DotBase == "umin") || (DotBase == "min" && Op.contains (".u."))) {
     mValues[&Call] =
       AcNirVal::FromDef (nir_umin (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
@@ -1845,22 +2434,37 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     return true;
   }
   if (DotBase == "fshl") {
-    nir_def *A     = GetDef (Call.getArgOperand (0));
-    nir_def *B     = GetDef (Call.getArgOperand (1));
-    nir_def *Sh    = nir_umod (&mB, GetDef (Call.getArgOperand (2)), nir_imm_intN_t (&mB, A->bit_size, A->bit_size));
-    nir_def *InvSh = nir_isub (&mB, nir_imm_intN_t (&mB, A->bit_size, A->bit_size), Sh);
+    nir_def *A       = GetDef (Call.getArgOperand (0));
+    nir_def *B       = GetDef (Call.getArgOperand (1));
+    nir_def *Sh      = nir_umod (&mB, GetDef (Call.getArgOperand (2)), nir_imm_intN_t (&mB, A->bit_size, A->bit_size));
+    nir_def *InvSh   = nir_isub (&mB, nir_imm_intN_t (&mB, A->bit_size, A->bit_size), Sh);
+    nir_def *Sh32    = (Sh->bit_size == 32u) ? Sh : nir_u2u32 (&mB, Sh);
+    nir_def *InvSh32 = (InvSh->bit_size == 32u) ? InvSh : nir_u2u32 (&mB, InvSh);
     nir_def *Res =
-      nir_bcsel (&mB, nir_ieq_imm (&mB, Sh, 0u), A, nir_ior (&mB, nir_ishl (&mB, A, Sh), nir_ushr (&mB, B, InvSh)));
+      nir_bcsel (&mB, nir_ieq_imm (&mB, Sh, 0u), A, nir_ior (&mB, nir_ishl (&mB, A, Sh32), nir_ushr (&mB, B, InvSh32)));
     mValues[&Call] = AcNirVal::FromDef (Res);
     return true;
   }
   if (DotBase == "fshr") {
-    nir_def *A     = GetDef (Call.getArgOperand (0));
-    nir_def *B     = GetDef (Call.getArgOperand (1));
-    nir_def *Sh    = nir_umod (&mB, GetDef (Call.getArgOperand (2)), nir_imm_intN_t (&mB, A->bit_size, A->bit_size));
-    nir_def *InvSh = nir_isub (&mB, nir_imm_intN_t (&mB, A->bit_size, A->bit_size), Sh);
+    nir_def *A       = GetDef (Call.getArgOperand (0));
+    nir_def *B       = GetDef (Call.getArgOperand (1));
+    nir_def *Sh      = nir_umod (&mB, GetDef (Call.getArgOperand (2)), nir_imm_intN_t (&mB, A->bit_size, A->bit_size));
+    nir_def *InvSh   = nir_isub (&mB, nir_imm_intN_t (&mB, A->bit_size, A->bit_size), Sh);
+    nir_def *Sh32    = (Sh->bit_size == 32u) ? Sh : nir_u2u32 (&mB, Sh);
+    nir_def *InvSh32 = (InvSh->bit_size == 32u) ? InvSh : nir_u2u32 (&mB, InvSh);
     nir_def *Res =
-      nir_bcsel (&mB, nir_ieq_imm (&mB, Sh, 0u), B, nir_ior (&mB, nir_ushr (&mB, B, Sh), nir_ishl (&mB, A, InvSh)));
+      nir_bcsel (&mB, nir_ieq_imm (&mB, Sh, 0u), B, nir_ior (&mB, nir_ushr (&mB, B, Sh32), nir_ishl (&mB, A, InvSh32)));
+    mValues[&Call] = AcNirVal::FromDef (Res);
+    return true;
+  }
+  if (DotBase == "rotate") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *S     = GetDef (Call.getArgOperand (1));
+    nir_def *S32   = (S->bit_size == 32u) ? S : nir_u2u32 (&mB, S);
+    nir_def *Sh    = nir_iand_imm (&mB, S32, X->bit_size - 1u);
+    nir_def *InvSh = nir_isub (&mB, nir_imm_int (&mB, X->bit_size), Sh);
+    nir_def *Res =
+      nir_bcsel (&mB, nir_ieq_imm (&mB, Sh, 0u), X, nir_ior (&mB, nir_ishl (&mB, X, Sh), nir_ushr (&mB, X, InvSh)));
     mValues[&Call] = AcNirVal::FromDef (Res);
     return true;
   }
@@ -1889,8 +2493,58 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     mValues[&Call] = AcNirVal::FromDef (Res);
     return true;
   }
-  if (DotBase == "bitreverse") {
+  if ((DotBase == "bitreverse") || (DotBase == "reverse_bits")) {
     mValues[&Call] = AcNirVal::FromDef (nir_bitfield_reverse (&mB, GetDef (Call.getArgOperand (0))));
+    return true;
+  }
+  if (DotBase == "get_simdgroup_size") {
+    nir_def *Sz   = nir_load_subgroup_size (&mB);
+    unsigned Bits = LlvmScalarBitSize (Call.getType ());
+    if (Bits != 32u) {
+      Sz = nir_u2uN (&mB, Sz, Bits);
+    }
+    mValues[&Call] = AcNirVal::FromDef (Sz);
+    return true;
+  }
+  if (DotBase == "get_thread_index_in_simdgroup") {
+    nir_def *Idx  = nir_load_subgroup_invocation (&mB);
+    unsigned Bits = LlvmScalarBitSize (Call.getType ());
+    if (Bits != 32u) {
+      Idx = nir_u2uN (&mB, Idx, Bits);
+    }
+    mValues[&Call] = AcNirVal::FromDef (Idx);
+    return true;
+  }
+  if ((DotBase == "simd_sum") || (DotBase == "simd_min") || (DotBase == "simd_max") || (DotBase == "simd_and") ||
+      (DotBase == "simd_or") || (DotBase == "simd_xor")) {
+    nir_def *Val   = GetDef (Call.getArgOperand (0));
+    bool     IsFlt = Call.getType ()->getScalarType ()->isFloatingPointTy ();
+    nir_op   RedOp = nir_op_iadd;
+    if (DotBase == "simd_sum") {
+      RedOp = IsFlt ? nir_op_fadd : nir_op_iadd;
+    } else if (DotBase == "simd_min") {
+      RedOp = IsFlt ? nir_op_fmin : (Op.contains (".s.") ? nir_op_imin : nir_op_umin);
+    } else if (DotBase == "simd_max") {
+      RedOp = IsFlt ? nir_op_fmax : (Op.contains (".s.") ? nir_op_imax : nir_op_umax);
+    } else if (DotBase == "simd_and") {
+      RedOp = nir_op_iand;
+    } else if (DotBase == "simd_or") {
+      RedOp = nir_op_ior;
+    } else if (DotBase == "simd_xor") {
+      RedOp = nir_op_ixor;
+    }
+    _nir_reduce_indices Idx = {};
+    Idx.reduction_op        = RedOp;
+    Idx.cluster_size        = 0u;
+    if (Val->num_components == 1u) {
+      mValues[&Call] = AcNirVal::FromDef (_nir_build_reduce (&mB, Val, Idx));
+    } else {
+      nir_def *Comps[4] = {};
+      for (unsigned c = 0; c < Val->num_components; ++c) {
+        Comps[c] = _nir_build_reduce (&mB, nir_channel (&mB, Val, c), Idx);
+      }
+      mValues[&Call] = AcNirVal::FromDef (nir_vec (&mB, Comps, Val->num_components));
+    }
     return true;
   }
   if (Name.starts_with ("llvm.memcpy.") || Name.starts_with ("llvm.memmove.")) {
@@ -2038,13 +2692,13 @@ AirToNirTranslator::TranslateInstruction (llvm::Instruction &Inst, std::string *
         D = nir_frem (&mB, L, R);
         break;
       case llvm::Instruction::Shl:
-        D = nir_ishl (&mB, L, R);
+        D = nir_ishl (&mB, L, (R->bit_size == 32u) ? R : nir_u2u32 (&mB, R));
         break;
       case llvm::Instruction::LShr:
-        D = nir_ushr (&mB, L, R);
+        D = nir_ushr (&mB, L, (R->bit_size == 32u) ? R : nir_u2u32 (&mB, R));
         break;
       case llvm::Instruction::AShr:
-        D = nir_ishr (&mB, L, R);
+        D = nir_ishr (&mB, L, (R->bit_size == 32u) ? R : nir_u2u32 (&mB, R));
         break;
       case llvm::Instruction::And:
         D = nir_iand (&mB, L, R);

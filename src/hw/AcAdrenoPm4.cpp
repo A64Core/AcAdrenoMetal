@@ -71,8 +71,24 @@ HalfToFloat (uint16_t H)
   return F;
 }
 
+uint16_t
+FloatToHalf (float F)
+{
+  uint32_t Bits = FloatToU32 (F);
+  uint32_t Sign = (Bits >> 16) & 0x8000u;
+  int32_t  Exp  = static_cast<int32_t> ((Bits >> 23) & 0xFFu) - 127 + 15;
+  uint32_t Mant = Bits & 0x7FFFFFu;
+  if (Exp <= 0) {
+    return static_cast<uint16_t> (Sign);
+  }
+  if (Exp >= 31) {
+    return static_cast<uint16_t> (Sign | 0x7C00u);
+  }
+  return static_cast<uint16_t> (Sign | (static_cast<uint32_t> (Exp) << 10) | (Mant >> 13));
+}
+
 enum a6xx_format
-ToA6xxFormat (AcPixelFormat Fmt)
+ToA6xxTexFormat (AcPixelFormat Fmt)
 {
   switch (Fmt) {
     case AcPixelFormat::BGRA8Unorm:
@@ -83,15 +99,58 @@ ToA6xxFormat (AcPixelFormat Fmt)
     case AcPixelFormat::RGBA16Float:
       return FMT6_16_16_16_16_FLOAT;
     case AcPixelFormat::R8Unorm:
+    case AcPixelFormat::A8Unorm:
       return FMT6_8_UNORM;
     case AcPixelFormat::RG8Unorm:
       return FMT6_8_8_UNORM;
     case AcPixelFormat::R32Float:
+    case AcPixelFormat::Depth32Float:
       return FMT6_32_FLOAT;
+    case AcPixelFormat::RG32Float:
+      return FMT6_32_32_FLOAT;
     case AcPixelFormat::RGBA32Float:
       return FMT6_32_32_32_32_FLOAT;
+    case AcPixelFormat::BGR10A2Unorm:
+    case AcPixelFormat::RGB10A2Unorm:
+      return FMT6_10_10_10_2_UNORM;
+    case AcPixelFormat::R16Float:
+      return FMT6_16_FLOAT;
+    case AcPixelFormat::RG16Float:
+      return FMT6_16_16_FLOAT;
+    case AcPixelFormat::R16Unorm:
+      return FMT6_16_UNORM;
+    case AcPixelFormat::RG16Unorm:
+      return FMT6_16_16_UNORM;
+    case AcPixelFormat::RGBA16Unorm:
+      return FMT6_16_16_16_16_UNORM;
+    case AcPixelFormat::Depth24UnormStencil:
+      return FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8;
+    case AcPixelFormat::Stencil8:
+      return FMT6_8_UINT;
     default:
       return FMT6_8_8_8_8_UNORM;
+  }
+}
+
+enum a6xx_format
+ToA6xxFormat (AcPixelFormat Fmt)
+{
+  if ((Fmt == AcPixelFormat::BGR10A2Unorm) || (Fmt == AcPixelFormat::RGB10A2Unorm)) {
+    return FMT6_10_10_10_2_UNORM_DEST;
+  }
+  return ToA6xxTexFormat (Fmt);
+}
+
+enum a6xx_depth_format
+ToA6xxDepthFormat (AcPixelFormat Fmt)
+{
+  switch (Fmt) {
+    case AcPixelFormat::Depth32Float:
+      return DEPTH6_32;
+    case AcPixelFormat::Depth24UnormStencil:
+      return DEPTH6_24_8;
+    default:
+      return DEPTH6_NONE;
   }
 }
 
@@ -107,6 +166,7 @@ ToA6xxSwap (AcPixelFormat Fmt)
   switch (Fmt) {
     case AcPixelFormat::BGRA8Unorm:
     case AcPixelFormat::BGRA8UnormSrgb:
+    case AcPixelFormat::BGR10A2Unorm:
       return WXYZ; // [B, G, R, A] in memory
     default:
       return WZYX; // [R, G, B, A] in memory
@@ -120,13 +180,334 @@ BytesPerPixel (AcPixelFormat Fmt)
     case AcPixelFormat::RGBA32Float:
       return 16u;
     case AcPixelFormat::RGBA16Float:
+    case AcPixelFormat::RGBA16Unorm:
+    case AcPixelFormat::RG32Float:
       return 8u;
     case AcPixelFormat::RG8Unorm:
+    case AcPixelFormat::R16Float:
+    case AcPixelFormat::R16Unorm:
       return 2u;
     case AcPixelFormat::R8Unorm:
+    case AcPixelFormat::A8Unorm:
+    case AcPixelFormat::Stencil8:
       return 1u;
+    case AcPixelFormat::RG16Float:
+    case AcPixelFormat::RG16Unorm:
+    case AcPixelFormat::BGR10A2Unorm:
+    case AcPixelFormat::RGB10A2Unorm:
+    case AcPixelFormat::R32Float:
+    case AcPixelFormat::Depth32Float:
+    case AcPixelFormat::Depth24UnormStencil:
     default:
       return 4u;
+  }
+}
+
+bool
+ToA6xxVertexFormat (AcVertexFormat Fmt, enum a6xx_format *OutFmt, bool *OutFloat)
+{
+  *OutFloat = true;
+  switch (Fmt) {
+    case AcVertexFormat::Float:
+      *OutFmt = FMT6_32_FLOAT;
+      return true;
+    case AcVertexFormat::Float2:
+      *OutFmt = FMT6_32_32_FLOAT;
+      return true;
+    case AcVertexFormat::Float3:
+      *OutFmt = FMT6_32_32_32_FLOAT;
+      return true;
+    case AcVertexFormat::Float4:
+      *OutFmt = FMT6_32_32_32_32_FLOAT;
+      return true;
+    case AcVertexFormat::Half:
+      *OutFmt = FMT6_16_FLOAT;
+      return true;
+    case AcVertexFormat::Half2:
+      *OutFmt = FMT6_16_16_FLOAT;
+      return true;
+    case AcVertexFormat::Half3:
+      *OutFmt = FMT6_16_16_16_FLOAT;
+      return true;
+    case AcVertexFormat::Half4:
+      *OutFmt = FMT6_16_16_16_16_FLOAT;
+      return true;
+    case AcVertexFormat::UCharNormalized:
+      *OutFmt = FMT6_8_UNORM;
+      return true;
+    case AcVertexFormat::UChar2Normalized:
+      *OutFmt = FMT6_8_8_UNORM;
+      return true;
+    case AcVertexFormat::UChar3Normalized:
+      *OutFmt = FMT6_8_8_8_UNORM;
+      return true;
+    case AcVertexFormat::UChar4Normalized:
+      *OutFmt = FMT6_8_8_8_8_UNORM;
+      return true;
+    case AcVertexFormat::CharNormalized:
+      *OutFmt = FMT6_8_SNORM;
+      return true;
+    case AcVertexFormat::Char2Normalized:
+      *OutFmt = FMT6_8_8_SNORM;
+      return true;
+    case AcVertexFormat::Char3Normalized:
+      *OutFmt = FMT6_8_8_8_SNORM;
+      return true;
+    case AcVertexFormat::Char4Normalized:
+      *OutFmt = FMT6_8_8_8_8_SNORM;
+      return true;
+    case AcVertexFormat::UShortNormalized:
+      *OutFmt = FMT6_16_UNORM;
+      return true;
+    case AcVertexFormat::UShort2Normalized:
+      *OutFmt = FMT6_16_16_UNORM;
+      return true;
+    case AcVertexFormat::UShort3Normalized:
+      *OutFmt = FMT6_16_16_16_UNORM;
+      return true;
+    case AcVertexFormat::UShort4Normalized:
+      *OutFmt = FMT6_16_16_16_16_UNORM;
+      return true;
+    case AcVertexFormat::ShortNormalized:
+      *OutFmt = FMT6_16_SNORM;
+      return true;
+    case AcVertexFormat::Short2Normalized:
+      *OutFmt = FMT6_16_16_SNORM;
+      return true;
+    case AcVertexFormat::Short3Normalized:
+      *OutFmt = FMT6_16_16_16_SNORM;
+      return true;
+    case AcVertexFormat::Short4Normalized:
+      *OutFmt = FMT6_16_16_16_16_SNORM;
+      return true;
+    case AcVertexFormat::UChar:
+      *OutFmt   = FMT6_8_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UChar2:
+      *OutFmt   = FMT6_8_8_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UChar3:
+      *OutFmt   = FMT6_8_8_8_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UChar4:
+      *OutFmt   = FMT6_8_8_8_8_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Char:
+      *OutFmt   = FMT6_8_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Char2:
+      *OutFmt   = FMT6_8_8_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Char3:
+      *OutFmt   = FMT6_8_8_8_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Char4:
+      *OutFmt   = FMT6_8_8_8_8_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UShort:
+      *OutFmt   = FMT6_16_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UShort2:
+      *OutFmt   = FMT6_16_16_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UShort3:
+      *OutFmt   = FMT6_16_16_16_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UShort4:
+      *OutFmt   = FMT6_16_16_16_16_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Short:
+      *OutFmt   = FMT6_16_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Short2:
+      *OutFmt   = FMT6_16_16_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Short3:
+      *OutFmt   = FMT6_16_16_16_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Short4:
+      *OutFmt   = FMT6_16_16_16_16_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Int:
+      *OutFmt   = FMT6_32_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Int2:
+      *OutFmt   = FMT6_32_32_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Int3:
+      *OutFmt   = FMT6_32_32_32_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::Int4:
+      *OutFmt   = FMT6_32_32_32_32_SINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UInt:
+      *OutFmt   = FMT6_32_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UInt2:
+      *OutFmt   = FMT6_32_32_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UInt3:
+      *OutFmt   = FMT6_32_32_32_UINT;
+      *OutFloat = false;
+      return true;
+    case AcVertexFormat::UInt4:
+      *OutFmt   = FMT6_32_32_32_32_UINT;
+      *OutFloat = false;
+      return true;
+    default:
+      return false;
+  }
+}
+
+enum adreno_rb_blend_factor
+ToA6xxBlendFactor (AcBlendFactor F)
+{
+  switch (F) {
+    case AcBlendFactor::Zero:
+      return FACTOR_ZERO;
+    case AcBlendFactor::One:
+      return FACTOR_ONE;
+    case AcBlendFactor::SrcColor:
+      return FACTOR_SRC_COLOR;
+    case AcBlendFactor::OneMinusSrcColor:
+      return FACTOR_ONE_MINUS_SRC_COLOR;
+    case AcBlendFactor::SrcAlpha:
+      return FACTOR_SRC_ALPHA;
+    case AcBlendFactor::OneMinusSrcAlpha:
+      return FACTOR_ONE_MINUS_SRC_ALPHA;
+    case AcBlendFactor::DstColor:
+      return FACTOR_DST_COLOR;
+    case AcBlendFactor::OneMinusDstColor:
+      return FACTOR_ONE_MINUS_DST_COLOR;
+    case AcBlendFactor::DstAlpha:
+      return FACTOR_DST_ALPHA;
+    case AcBlendFactor::OneMinusDstAlpha:
+      return FACTOR_ONE_MINUS_DST_ALPHA;
+    case AcBlendFactor::SrcAlphaSaturated:
+      return FACTOR_SRC_ALPHA_SATURATE;
+    case AcBlendFactor::BlendColor:
+      return FACTOR_CONSTANT_COLOR;
+    case AcBlendFactor::OneMinusBlendColor:
+      return FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    case AcBlendFactor::BlendAlpha:
+      return FACTOR_CONSTANT_ALPHA;
+    case AcBlendFactor::OneMinusBlendAlpha:
+      return FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+    case AcBlendFactor::Src1Color:
+      return FACTOR_SRC1_COLOR;
+    case AcBlendFactor::OneMinusSrc1Color:
+      return FACTOR_ONE_MINUS_SRC1_COLOR;
+    case AcBlendFactor::Src1Alpha:
+      return FACTOR_SRC1_ALPHA;
+    case AcBlendFactor::OneMinusSrc1Alpha:
+      return FACTOR_ONE_MINUS_SRC1_ALPHA;
+    default:
+      return FACTOR_ONE;
+  }
+}
+
+enum a3xx_rb_blend_opcode
+ToA6xxBlendOp (AcBlendOp Op)
+{
+  switch (Op) {
+    case AcBlendOp::Subtract:
+      return BLEND_SRC_MINUS_DST;
+    case AcBlendOp::ReverseSubtract:
+      return BLEND_DST_MINUS_SRC;
+    case AcBlendOp::Min:
+      return BLEND_MIN_DST_SRC;
+    case AcBlendOp::Max:
+      return BLEND_MAX_DST_SRC;
+    case AcBlendOp::Add:
+    default:
+      return BLEND_DST_PLUS_SRC;
+  }
+}
+
+enum adreno_compare_func
+ToA6xxCompareFunc (AcCompareFunc F)
+{
+  return static_cast<enum adreno_compare_func> (static_cast<uint8_t> (F) & 7u);
+}
+
+enum adreno_stencil_op
+ToA6xxStencilOp (AcStencilOp Op)
+{
+  return static_cast<enum adreno_stencil_op> (static_cast<uint8_t> (Op) & 7u);
+}
+
+void
+EncodeA2dClearColor (AcPixelFormat Fmt, const float Rgba[4], uint32_t Out[4])
+{
+  auto ToUnorm8 = [] (float F) -> uint32_t {
+    float Clamped = std::min (std::max (F, 0.0f), 1.0f);
+    return static_cast<uint32_t> (std::lround (Clamped * 255.0f)) & 0xFFu;
+  };
+  auto ToUnorm10 = [] (float F) -> uint32_t {
+    float Clamped = std::min (std::max (F, 0.0f), 1.0f);
+    return static_cast<uint32_t> (std::lround (Clamped * 1023.0f)) & 0x3FFu;
+  };
+  auto ToUnorm16 = [] (float F) -> uint32_t {
+    float Clamped = std::min (std::max (F, 0.0f), 1.0f);
+    return static_cast<uint32_t> (std::lround (Clamped * 65535.0f)) & 0xFFFFu;
+  };
+  switch (Fmt) {
+    case AcPixelFormat::RGBA16Float:
+    case AcPixelFormat::RG16Float:
+    case AcPixelFormat::R16Float:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (FloatToHalf (Rgba[i]));
+      }
+      break;
+    case AcPixelFormat::RGBA32Float:
+    case AcPixelFormat::RG32Float:
+    case AcPixelFormat::R32Float:
+    case AcPixelFormat::Depth32Float:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = FloatToU32 (Rgba[i]);
+      }
+      break;
+    case AcPixelFormat::BGR10A2Unorm:
+    case AcPixelFormat::RGB10A2Unorm:
+      Out[0] = ToUnorm10 (Rgba[0]);
+      Out[1] = ToUnorm10 (Rgba[1]);
+      Out[2] = ToUnorm10 (Rgba[2]);
+      Out[3] = static_cast<uint32_t> (std::lround (std::min (std::max (Rgba[3], 0.0f), 1.0f) * 3.0f)) & 0x3u;
+      break;
+    case AcPixelFormat::R16Unorm:
+    case AcPixelFormat::RG16Unorm:
+    case AcPixelFormat::RGBA16Unorm:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = ToUnorm16 (Rgba[i]);
+      }
+      break;
+    default:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = ToUnorm8 (Rgba[i]);
+      }
+      break;
   }
 }
 
@@ -456,25 +837,56 @@ EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
   std::memset (Out, 0, 16u * sizeof (uint32_t));
   uint32_t Pitch = (Tex.BytesPerRow != 0u) ? Tex.BytesPerRow : ((Tex.Width * BytesPerPixel (Tex.Format) + 63u) & ~63u);
 
-  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle (RGBA identity), 1 mip level.
-  Out[0] = A6XX_TEX_MEMOBJ_0_FMT (ToA6xxFormat (Tex.Format)) | A6XX_TEX_MEMOBJ_0_TILE_MODE (TILE6_LINEAR) |
-           A6XX_TEX_MEMOBJ_0_SWAP (ToA6xxSwap (Tex.Format)) | A6XX_TEX_MEMOBJ_0_SWIZ_X (A6XX_TEX_X) |
-           A6XX_TEX_MEMOBJ_0_SWIZ_Y (A6XX_TEX_Y) | A6XX_TEX_MEMOBJ_0_SWIZ_Z (A6XX_TEX_Z) |
-           A6XX_TEX_MEMOBJ_0_SWIZ_W (A6XX_TEX_W) | A6XX_TEX_MEMOBJ_0_MIPLVLS (0u) |
-           (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
+  enum a6xx_tex_swiz SwizX = A6XX_TEX_X;
+  enum a6xx_tex_swiz SwizY = A6XX_TEX_Y;
+  enum a6xx_tex_swiz SwizZ = A6XX_TEX_Z;
+  enum a6xx_tex_swiz SwizW = A6XX_TEX_W;
+  if (Tex.Format == AcPixelFormat::A8Unorm) {
+    SwizX = A6XX_TEX_ZERO;
+    SwizY = A6XX_TEX_ZERO;
+    SwizZ = A6XX_TEX_ZERO;
+    SwizW = A6XX_TEX_X;
+  }
+
+  enum a6xx_tex_type TexType = A6XX_TEX_2D;
+  uint32_t           Depth   = 1u;
+  if (Tex.Type == AcTextureType::Tex1D) {
+    TexType = A6XX_TEX_1D;
+  } else if (Tex.Type == AcTextureType::Tex3D) {
+    TexType = A6XX_TEX_3D;
+    Depth   = std::max<uint32_t> (Tex.Depth, 1u);
+  } else if (Tex.Type == AcTextureType::Tex2DArray) {
+    TexType = A6XX_TEX_2D;
+    Depth   = std::max<uint32_t> (Tex.ArrayLength, 1u);
+  } else if (Tex.Type == AcTextureType::TexCube) {
+    TexType = A6XX_TEX_CUBE;
+    Depth   = std::max<uint32_t> (Tex.ArrayLength, 6u);
+  }
+
+  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle, 1 mip level.
+  Out[0] = A6XX_TEX_MEMOBJ_0_FMT (ToA6xxTexFormat (Tex.Format)) | A6XX_TEX_MEMOBJ_0_TILE_MODE (TILE6_LINEAR) |
+           A6XX_TEX_MEMOBJ_0_SWAP (ToA6xxSwap (Tex.Format)) | A6XX_TEX_MEMOBJ_0_SWIZ_X (SwizX) |
+           A6XX_TEX_MEMOBJ_0_SWIZ_Y (SwizY) | A6XX_TEX_MEMOBJ_0_SWIZ_Z (SwizZ) | A6XX_TEX_MEMOBJ_0_SWIZ_W (SwizW) |
+           A6XX_TEX_MEMOBJ_0_MIPLVLS (0u) | (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
 
   // A6XX_TEX_MEMOBJ_1: width, height.
-  Out[1] = A6XX_TEX_MEMOBJ_1_WIDTH (Tex.Width) | A6XX_TEX_MEMOBJ_1_HEIGHT (Tex.Height);
+  Out[1] = A6XX_TEX_MEMOBJ_1_WIDTH (std::max<uint32_t> (Tex.Width, 1u)) |
+           A6XX_TEX_MEMOBJ_1_HEIGHT (std::max<uint32_t> (Tex.Height, 1u));
 
-  // A6XX_TEX_MEMOBJ_2: pitch (in bytes via helper macro), type = 2D.
-  Out[2] = A6XX_TEX_MEMOBJ_2_PITCH (Pitch) | A6XX_TEX_MEMOBJ_2_TYPE (A6XX_TEX_2D);
+  // A6XX_TEX_MEMOBJ_2: pitch (in bytes via helper macro), texture type.
+  Out[2] = A6XX_TEX_MEMOBJ_2_PITCH (Pitch) | A6XX_TEX_MEMOBJ_2_TYPE (TexType);
 
-  // A6XX_TEX_MEMOBJ_3: array pitch / tile_all.
-  Out[3] = 0u;
+  // A6XX_TEX_MEMOBJ_3: 4096-byte aligned array/slice pitch for 3D / 2DArray / Cube.
+  uint32_t SlicePitch = 0u;
+  if (Depth > 1u) {
+    uint32_t RawSlice = (Tex.BytesPerImage != 0u) ? Tex.BytesPerImage : (Pitch * std::max<uint32_t> (Tex.Height, 1u));
+    SlicePitch        = (RawSlice + 4095u) & ~4095u;
+  }
+  Out[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH (SlicePitch);
 
-  // A6XX_TEX_MEMOBJ_4 / 5: 64-bit GPU base address + depth = 1.
+  // A6XX_TEX_MEMOBJ_4 / 5: 64-bit GPU base address + depth/array length.
   Out[4] = static_cast<uint32_t> (Tex.GpuIova & 0xFFFFFFFFULL);
-  Out[5] = static_cast<uint32_t> ((Tex.GpuIova >> 32) & 0x1FFFFu) | A6XX_TEX_MEMOBJ_5_DEPTH (1u);
+  Out[5] = static_cast<uint32_t> ((Tex.GpuIova >> 32) & 0x1FFFFu) | A6XX_TEX_MEMOBJ_5_DEPTH (Depth);
 }
 
 void
@@ -537,8 +949,9 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
 
   uint32_t NumTex  = CountStageTextures (Desc.Textures);
   uint32_t NumSamp = CountStageSamplers (Shader, Desc.Samplers);
-  Cs.EmitReg (REG_A6XX_SP_CS_CONFIG,
-              A6XX_SP_CS_CONFIG_ENABLED | A6XX_SP_CS_CONFIG_NTEX (NumTex) | A6XX_SP_CS_CONFIG_NSAMP (NumSamp));
+  uint32_t NumUav  = NumTex;
+  Cs.EmitReg (REG_A6XX_SP_CS_CONFIG, A6XX_SP_CS_CONFIG_ENABLED | A6XX_SP_CS_CONFIG_NTEX (NumTex) |
+                                       A6XX_SP_CS_CONFIG_NSAMP (NumSamp) | A6XX_SP_CS_CONFIG_NUAV (NumUav));
 
   // 4. SP_CS_CNTL_0 / INSTR_SIZE / PC_OFFSET / BASE / PVT_MEM.
   enum a6xx_threadsize ThrSz = Shader.DoubleThreadsize ? THREAD128 : THREAD64;
@@ -549,7 +962,8 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
                                        (Shader.EarlyPreamble ? A6XX_SP_CS_CNTL_0_EARLYPREAMBLE : 0u) |
                                        (Shader.MergedRegs ? A6XX_SP_CS_CNTL_0_MERGEDREGS : 0u));
 
-  uint32_t                 SharedKb = std::max<uint32_t> ((Shader.SharedMemBytes + 1023u) / 1024u, 1u);
+  uint32_t                 TotalShared = std::max<uint32_t> (Shader.SharedMemBytes, Desc.ThreadgroupMemoryBytes);
+  uint32_t                 SharedKb = std::min<uint32_t> (std::max<uint32_t> ((TotalShared + 1023u) / 1024u, 1u), 32u);
   enum a6xx_const_ram_mode ConstMode =
     (ConstLen > 256u) ? CONSTLEN_512
                       : ((ConstLen > 192u) ? CONSTLEN_256 : ((ConstLen > 128u) ? CONSTLEN_192 : CONSTLEN_128));
@@ -614,13 +1028,27 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
                           Params, NumVec4 * 4u);
   }
 
-  // 8. Upload UBO0 buffer pointers, immediates, textures, and samplers.
+  // 8. Upload UBO0 buffer pointers, immediates, textures, samplers, and CS UAV/IBO descriptors.
   if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER, OutError)) {
     return false;
   }
   if (!UploadStageTexturesAndSamplers (Cs, Pool, Shader, Desc.Textures, Desc.Samplers, CP_LOAD_STATE6_FRAG, SB6_CS_TEX,
                                        REG_A6XX_SP_CS_TEXMEMOBJ_BASE, REG_A6XX_SP_CS_SAMPLER_BASE, OutError)) {
     return false;
+  }
+  Cs.EmitReg (REG_A6XX_SP_CS_USIZE, NumUav);
+  if (NumUav > 0u) {
+    std::vector<uint32_t> UavTable (NumUav * 16u, 0u);
+    for (const auto &T : Desc.Textures) {
+      EncodeA6xxTexConst2D (&UavTable[T.Slot * 16u], T);
+    }
+    AcPoolSlice UavSlice;
+    if (!Pool.Upload (UavTable.data (), UavTable.size () * sizeof (uint32_t), 64u, &UavSlice)) {
+      SetErr (OutError, "Pool OOM uploading A6xx CS UAV descriptors");
+      return false;
+    }
+    Cs.EmitReg64 (REG_A6XX_SP_CS_UAV_BASE, UavSlice.GpuIova);
+    EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_UAV, SB6_CS_UAV, 0u, NumUav, UavSlice.GpuIova);
   }
 
   // 9. Program NDRANGE & KERNEL_GROUP and launch CP_EXEC_CS.
@@ -661,13 +1089,47 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
 bool
 EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDesc &Pass, std::string *OutError)
 {
-  if ((Pass.ColorGpuIova == 0ULL) || (Pass.Width == 0u) || (Pass.Height == 0u)) {
+  // Build active render target list (RT0..RT3). Also support depth-only passes cleanly.
+  std::vector<AcColorAttachmentDesc> Rts;
+  if (Pass.ColorGpuIova != 0ULL) {
+    AcColorAttachmentDesc Rt0;
+    Rt0.GpuIova = Pass.ColorGpuIova;
+    Rt0.Width   = Pass.Width;
+    Rt0.Height  = Pass.Height;
+    Rt0.BytesPerRow =
+      (Pass.BytesPerRow != 0u) ? Pass.BytesPerRow : ((Pass.Width * BytesPerPixel (Pass.ColorFormat) + 63u) & ~63u);
+    Rt0.Format = Pass.ColorFormat;
+    Rt0.Clear  = Pass.ClearColor;
+    std::memcpy (Rt0.ClearRgba, Pass.ClearRgba, sizeof (Rt0.ClearRgba));
+    Rts.push_back (Rt0);
+  }
+  for (const auto &Extra : Pass.ExtraColorAttachments) {
+    if ((Extra.GpuIova != 0ULL) && (Rts.size () < 4u)) {
+      AcColorAttachmentDesc Rt = Extra;
+      if (Rt.Width == 0u) {
+        Rt.Width = Pass.Width;
+      }
+      if (Rt.Height == 0u) {
+        Rt.Height = Pass.Height;
+      }
+      if (Rt.BytesPerRow == 0u) {
+        Rt.BytesPerRow = (Rt.Width * BytesPerPixel (Rt.Format) + 63u) & ~63u;
+      }
+      Rts.push_back (Rt);
+    }
+  }
+
+  bool HasDepth   = (Pass.DepthGpuIova != 0ULL) && (ToA6xxDepthFormat (Pass.DepthFormat) != DEPTH6_NONE);
+  bool HasStencil = (Pass.StencilGpuIova != 0ULL);
+
+  if ((Rts.empty () && !HasDepth && !HasStencil) || (Pass.Width == 0u) || (Pass.Height == 0u)) {
     SetErr (OutError, "Invalid render pass target geometry or IOVA");
     return false;
   }
 
-  uint32_t Pitch =
-    (Pass.BytesPerRow != 0u) ? Pass.BytesPerRow : ((Pass.Width * BytesPerPixel (Pass.ColorFormat) + 63u) & ~63u);
+  uint32_t DepthPitch = (Pass.DepthBytesPerRow != 0u) ? Pass.DepthBytesPerRow
+                                                      : ((Pass.Width * BytesPerPixel (Pass.DepthFormat) + 63u) & ~63u);
+  uint32_t StencilPitch = (Pass.StencilBytesPerRow != 0u) ? Pass.StencilBytesPerRow : ((Pass.Width + 63u) & ~63u);
 
   // 1. Baseline 3D restore state (matches Mesa fd6_emit_restore + fd6_emit_sysmem_prep).
   EmitA6xxStaticBaseline (Cs);
@@ -756,46 +1218,92 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_SP_DS_CONST_CONFIG, 0u);
   Cs.EmitReg (REG_A6XX_SP_GS_CONST_CONFIG, 0u);
 
-  // 2. Optional A2D SYSMEM color clear (RM6_BLIT2DSCALE).
-  if (Pass.ClearColor) {
+  // 2. Optional A2D SYSMEM clears (color RTs, depth, and stencil).
+  bool AnyClear = false;
+  for (const auto &Rt : Rts) {
+    if (Rt.Clear) {
+      AnyClear = true;
+      break;
+    }
+  }
+  if (AnyClear || (HasDepth && Pass.ClearDepth) || (HasStencil && Pass.ClearStencil)) {
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    if (HasDepth || HasStencil) {
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
+    }
     Cs.EmitWaitForIdle ();
     Cs.EmitSetMarker (RM6_BLIT2DSCALE);
 
-    uint32_t A2dBltCntl = A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR |
-                          A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (ToA6xxFormat (Pass.ColorFormat)) |
-                          A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
-    Cs.EmitReg (REG_A6XX_RB_A2D_BLT_CNTL, A2dBltCntl);
-    Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, A2dBltCntl);
-    Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO,
-                A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (ToA6xxFormat (Pass.ColorFormat)) |
-                  A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
-                  A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (ToA6xxSwap (Pass.ColorFormat)));
-    Cs.EmitReg64 (REG_A6XX_RB_A2D_DEST_BUFFER_BASE, Pass.ColorGpuIova);
-    Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, A6XX_RB_A2D_DEST_BUFFER_PITCH (Pitch));
+    auto EmitA2dSolidFill = [&] (uint64_t DstIova, uint32_t DstPitch, uint32_t W, uint32_t H, enum a6xx_format Fmt,
+                                 enum a3xx_color_swap Swap, const uint32_t ClearDw[4]) {
+      uint32_t A2dBltCntl =
+        A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR | A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (Fmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
+      Cs.Pkt4 (REG_A6XX_RB_A2D_BLT_CNTL, 2u);
+      Cs.Emit (A2dBltCntl);
+      Cs.Emit (0u); // REG_A6XX_RB_A2D_PIXEL_CNTL
+      Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, A2dBltCntl);
+      Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
+                  A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (Fmt) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
+      Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (Fmt) |
+                                                      A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
+                                                      A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (Swap));
+      Cs.EmitReg64 (REG_A6XX_RB_A2D_DEST_BUFFER_BASE, DstIova);
+      Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, A6XX_RB_A2D_DEST_BUFFER_PITCH (DstPitch));
 
-    auto ToByte = [] (float F) -> uint32_t {
-      float Clamped = std::min (std::max (F, 0.0f), 1.0f);
-      return static_cast<uint32_t> (std::lround (Clamped * 255.0f)) & 0xFFu;
+      Cs.Pkt4 (REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, 4u);
+      Cs.Emit (ClearDw[0]);
+      Cs.Emit (ClearDw[1]);
+      Cs.Emit (ClearDw[2]);
+      Cs.Emit (ClearDw[3]);
+
+      Cs.Pkt4 (REG_A6XX_GRAS_A2D_DEST_TL, 2u);
+      Cs.Emit (A6XX_GRAS_A2D_DEST_TL_X (0u) | A6XX_GRAS_A2D_DEST_TL_Y (0u));
+      Cs.Emit (A6XX_GRAS_A2D_DEST_BR_X (W - 1u) | A6XX_GRAS_A2D_DEST_BR_Y (H - 1u));
+
+      Cs.Pkt7 (CP_BLIT, 1u);
+      Cs.Emit (CP_BLIT_0_OP (BLIT_OP_SCALE));
     };
-    Cs.Pkt4 (REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, 4u);
-    Cs.Emit (ToByte (Pass.ClearRgba[0]));
-    Cs.Emit (ToByte (Pass.ClearRgba[1]));
-    Cs.Emit (ToByte (Pass.ClearRgba[2]));
-    Cs.Emit (ToByte (Pass.ClearRgba[3]));
 
-    Cs.Pkt4 (REG_A6XX_GRAS_A2D_DEST_TL, 2u);
-    Cs.Emit (A6XX_GRAS_A2D_DEST_TL_X (0u) | A6XX_GRAS_A2D_DEST_TL_Y (0u));
-    Cs.Emit (A6XX_GRAS_A2D_DEST_BR_X (Pass.Width - 1u) | A6XX_GRAS_A2D_DEST_BR_Y (Pass.Height - 1u));
+    for (const auto &Rt : Rts) {
+      if (!Rt.Clear) {
+        continue;
+      }
+      uint32_t ClearDw[4] = {};
+      EncodeA2dClearColor (Rt.Format, Rt.ClearRgba, ClearDw);
+      EmitA2dSolidFill (Rt.GpuIova, Rt.BytesPerRow, Rt.Width, Rt.Height, ToA6xxFormat (Rt.Format),
+                        ToA6xxSwap (Rt.Format), ClearDw);
+    }
 
-    Cs.Pkt7 (CP_BLIT, 1u);
-    Cs.Emit (CP_BLIT_0_OP (BLIT_OP_SCALE));
+    if (HasDepth && Pass.ClearDepth) {
+      uint32_t ClearDw[4] = {};
+      if (Pass.DepthFormat == AcPixelFormat::Depth32Float) {
+        ClearDw[0] = FloatToU32 (Pass.ClearDepthVal);
+        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_32_FLOAT, WZYX, ClearDw);
+      } else {
+        float    Clamped = std::min (std::max (Pass.ClearDepthVal, 0.0f), 1.0f);
+        uint32_t Z24     = static_cast<uint32_t> (std::lround (Clamped * 16777215.0f)) & 0xFFFFFFu;
+        uint32_t Packed  = (Z24 << 8) | (Pass.ClearStencil ? static_cast<uint32_t> (Pass.ClearStencilVal) : 0u);
+        ClearDw[0]       = Packed & 0xFFu;
+        ClearDw[1]       = (Packed >> 8) & 0xFFu;
+        ClearDw[2]       = (Packed >> 16) & 0xFFu;
+        ClearDw[3]       = (Packed >> 24) & 0xFFu;
+        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX, ClearDw);
+      }
+    }
+
+    if (HasStencil && Pass.ClearStencil) {
+      uint32_t ClearDw[4] = {Pass.ClearStencilVal, 0u, 0u, 0u};
+      EmitA2dSolidFill (Pass.StencilGpuIova, StencilPitch, Pass.Width, Pass.Height, FMT6_8_UINT, WZYX, ClearDw);
+    }
 
     Cs.EmitWaitForIdle ();
     if (Pass.ScratchTsIova != 0ULL) {
       Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 1u);
     }
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    if (HasDepth || HasStencil) {
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
+    }
     Cs.EmitWaitForIdle ();
   }
 
@@ -858,20 +1366,53 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_TPL1_DEST_MSAA_CNTL,
               A6XX_TPL1_DEST_MSAA_CNTL_SAMPLES (MSAA_ONE) | A6XX_TPL1_DEST_MSAA_CNTL_MSAA_DISABLE);
 
-  // Program RB_MRT[0] for SYSMEM linear render target.
-  Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (1u));
-  Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (1u));
-  Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, A6XX_RB_PS_OUTPUT_MASK_RT0 (0xFu));
-  Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, A6XX_SP_PS_OUTPUT_MASK_RT0 (0xFu));
-  Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, IsSrgbFormat (Pass.ColorFormat) ? A6XX_RB_SRGB_CNTL_SRGB_MRT0 : 0u);
-  Cs.EmitReg (REG_A6XX_RB_MRT (0u) + 2u, A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT (ToA6xxFormat (Pass.ColorFormat)) |
-                                           A6XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE (TILE6_LINEAR) |
-                                           A6XX_RB_MRT_BUF_INFO_COLOR_SWAP (ToA6xxSwap (Pass.ColorFormat)));
-  Cs.EmitReg (REG_A6XX_SP_PS_MRT (0u), A6XX_SP_PS_MRT_REG_COLOR_FORMAT (ToA6xxFormat (Pass.ColorFormat)));
-  Cs.EmitReg (REG_A6XX_RB_MRT_PITCH (0u), A6XX_RB_MRT_PITCH (Pitch));
-  Cs.EmitReg (REG_A6XX_RB_MRT_ARRAY_PITCH (0u), A6XX_RB_MRT_ARRAY_PITCH (Pitch * Pass.Height));
-  Cs.EmitReg64 (REG_A6XX_RB_MRT_BASE (0u), Pass.ColorGpuIova);
-  Cs.EmitReg (REG_A6XX_RB_MRT_BASE_GMEM (0u), 0u);
+  // Program RB_MRT[0..N-1] for SYSMEM linear render targets.
+  uint32_t NumRts   = static_cast<uint32_t> (Rts.size ());
+  uint32_t OutMask  = 0u;
+  uint32_t SrgbMask = 0u;
+  for (uint32_t rt = 0; rt < NumRts; ++rt) {
+    OutMask |= (0xFu << (rt * 4u));
+    if (IsSrgbFormat (Rts[rt].Format)) {
+      SrgbMask |= (1u << rt);
+    }
+  }
+  Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (NumRts));
+  Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (NumRts));
+  Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, OutMask);
+  Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, OutMask);
+  Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, SrgbMask);
+  for (uint32_t rt = 0; rt < NumRts; ++rt) {
+    const auto      &Rt     = Rts[rt];
+    enum a6xx_format Fmt    = ToA6xxFormat (Rt.Format);
+    uint32_t         RtSize = Rt.BytesPerRow * Rt.Height;
+    Cs.EmitReg (REG_A6XX_RB_MRT (rt) + 2u, A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT (Fmt) |
+                                             A6XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE (TILE6_LINEAR) |
+                                             A6XX_RB_MRT_BUF_INFO_COLOR_SWAP (ToA6xxSwap (Rt.Format)));
+    Cs.EmitReg (REG_A6XX_SP_PS_MRT (rt), A6XX_SP_PS_MRT_REG_COLOR_FORMAT (Fmt));
+    Cs.EmitReg (REG_A6XX_RB_MRT_PITCH (rt), A6XX_RB_MRT_PITCH (Rt.BytesPerRow));
+    Cs.EmitReg (REG_A6XX_RB_MRT_ARRAY_PITCH (rt), A6XX_RB_MRT_ARRAY_PITCH (RtSize));
+    Cs.EmitReg64 (REG_A6XX_RB_MRT_BASE (rt), Rt.GpuIova);
+    Cs.EmitReg (REG_A6XX_RB_MRT_BASE_GMEM (rt), 0u);
+  }
+
+  // Program Depth & Separate Stencil SYSMEM buffers when attached.
+  if (HasDepth) {
+    enum a6xx_depth_format DFmt = ToA6xxDepthFormat (Pass.DepthFormat);
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_BUFFER_INFO, A6XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT (DFmt));
+    Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_BUFFER_INFO, A6XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT (DFmt));
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_BUFFER_PITCH, A6XX_RB_DEPTH_BUFFER_PITCH (DepthPitch));
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH, A6XX_RB_DEPTH_BUFFER_ARRAY_PITCH (DepthPitch * Pass.Height));
+    Cs.EmitReg64 (REG_A6XX_RB_DEPTH_BUFFER_BASE, Pass.DepthGpuIova);
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_GMEM_BASE, 0u);
+  }
+  if (HasStencil) {
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_BUFFER_INFO, A6XX_RB_STENCIL_BUFFER_INFO_SEPARATE_STENCIL);
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_BUFFER_PITCH, A6XX_RB_STENCIL_BUFFER_PITCH (StencilPitch));
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH,
+                A6XX_RB_STENCIL_BUFFER_ARRAY_PITCH (StencilPitch * Pass.Height));
+    Cs.EmitReg64 (REG_A6XX_RB_STENCIL_BUFFER_BASE, Pass.StencilGpuIova);
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_GMEM_BASE, 0u);
+  }
 
   // 4. Emit each draw in the render pass.
   for (const auto &Draw : Pass.Draws) {
@@ -934,34 +1475,110 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
     Cs.EmitReg (REG_A6XX_GRAS_SU_CNTL, SuCntl);
 
-    // Blend control for RT0.
-    uint32_t Mask = static_cast<uint32_t> (Draw.WriteMask & 0xFu);
-    if (Draw.BlendEnable) {
-      Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (0u),
-                  A6XX_RB_MRT_CONTROL_COLOR_BLEND_EN | A6XX_RB_MRT_CONTROL_ALPHA_BLEND_EN |
+    // Blend control for RT0..RT(NumRts-1) + constant blend color.
+    uint32_t BlendMask = 0u;
+    Cs.Pkt4 (REG_A6XX_RB_BLEND_CONSTANT_RED_FP32, 4u);
+    Cs.Emit (FloatToU32 (Draw.BlendColor[0]));
+    Cs.Emit (FloatToU32 (Draw.BlendColor[1]));
+    Cs.Emit (FloatToU32 (Draw.BlendColor[2]));
+    Cs.Emit (FloatToU32 (Draw.BlendColor[3]));
+
+    for (uint32_t rt = 0; rt < std::max<uint32_t> (NumRts, 1u); ++rt) {
+      AcBlendAttachmentDesc B;
+      if (Draw.HasFullBlendState && (rt < 4u)) {
+        B = Draw.BlendAttachments[rt];
+      } else if (rt == 0u) {
+        B.Enable    = Draw.BlendEnable;
+        B.RgbSrc    = AcBlendFactor::One;
+        B.RgbDst    = AcBlendFactor::OneMinusSrcAlpha;
+        B.RgbOp     = AcBlendOp::Add;
+        B.AlphaSrc  = AcBlendFactor::One;
+        B.AlphaDst  = AcBlendFactor::OneMinusSrcAlpha;
+        B.AlphaOp   = AcBlendOp::Add;
+        B.WriteMask = Draw.WriteMask;
+      }
+      uint32_t Mask = static_cast<uint32_t> (B.WriteMask & 0xFu);
+      if (B.Enable) {
+        BlendMask |= (1u << rt);
+        Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (rt),
+                    A6XX_RB_MRT_CONTROL_COLOR_BLEND_EN | A6XX_RB_MRT_CONTROL_ALPHA_BLEND_EN |
+                      A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (Mask));
+        Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (rt),
+                    A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR (ToA6xxBlendFactor (B.RgbSrc)) |
+                      A6XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE (ToA6xxBlendOp (B.RgbOp)) |
+                      A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR (ToA6xxBlendFactor (B.RgbDst)) |
+                      A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR (ToA6xxBlendFactor (B.AlphaSrc)) |
+                      A6XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE (ToA6xxBlendOp (B.AlphaOp)) |
+                      A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR (ToA6xxBlendFactor (B.AlphaDst)));
+      } else {
+        Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (rt),
                     A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (Mask));
-      Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (0u),
-                  A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR (FACTOR_ONE) |
-                    A6XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE (BLEND_DST_PLUS_SRC) |
-                    A6XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR (FACTOR_ONE_MINUS_SRC_ALPHA) |
-                    A6XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR (FACTOR_ONE) |
-                    A6XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE (BLEND_DST_PLUS_SRC) |
-                    A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR (FACTOR_ONE_MINUS_SRC_ALPHA));
-    } else {
-      Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (0u),
-                  A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (Mask));
-      Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (0u), 0u);
+        Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (rt), 0u);
+      }
     }
-    Cs.EmitReg (REG_A6XX_RB_BLEND_CNTL, A6XX_RB_BLEND_CNTL_BLEND_READS_DEST (Draw.BlendEnable ? 1u : 0u) |
+    Cs.EmitReg (REG_A6XX_RB_BLEND_CNTL, A6XX_RB_BLEND_CNTL_BLEND_READS_DEST (BlendMask) |
                                           A6XX_RB_BLEND_CNTL_INDEPENDENT_BLEND |
                                           A6XX_RB_BLEND_CNTL_SAMPLE_MASK (0xFFFFu));
-    Cs.EmitReg (REG_A6XX_SP_BLEND_CNTL, A6XX_SP_BLEND_CNTL_ENABLE_BLEND (Draw.BlendEnable ? 1u : 0u));
+    Cs.EmitReg (REG_A6XX_SP_BLEND_CNTL, A6XX_SP_BLEND_CNTL_ENABLE_BLEND (BlendMask));
+
+    // Per-draw Depth & Stencil state.
+    const auto &Ds          = Draw.DepthStencil;
+    bool        FsWritesZ   = false;
+    uint8_t     DepthOutReg = kInvalidReg;
+    for (const auto &Out : Fs.Outputs) {
+      if (Out.Slot == FRAG_RESULT_DEPTH) {
+        FsWritesZ   = true;
+        DepthOutReg = Out.RegId;
+        break;
+      }
+    }
+    bool     DoDepthTest  = HasDepth && (Ds.DepthTestEnable || Ds.DepthWriteEnable);
+    uint32_t RbDepthCntl  = 0u;
+    uint32_t GrasDepthCtl = 0u;
+    if (DoDepthTest) {
+      RbDepthCntl  = A6XX_RB_DEPTH_CNTL_Z_TEST_ENABLE | A6XX_RB_DEPTH_CNTL_Z_READ_ENABLE |
+                     A6XX_RB_DEPTH_CNTL_ZFUNC (ToA6xxCompareFunc (Ds.DepthCompare)) |
+                     (Ds.DepthWriteEnable ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u);
+      GrasDepthCtl = A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE;
+    }
+    enum a6xx_ztest_mode ZMode = (Fs.HasKill || FsWritesZ) ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_PLANE_CNTL, A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
+    Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL, A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
+    Cs.EmitReg (REG_A6XX_RB_DEPTH_CNTL, RbDepthCntl);
+    Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_CNTL, GrasDepthCtl);
+
+    bool     HasStencilBuf = HasStencil || (HasDepth && (Pass.DepthFormat == AcPixelFormat::Depth24UnormStencil));
+    uint32_t RbStencilCtl  = 0u;
+    uint32_t GrasStCtl     = 0u;
+    if (HasStencilBuf && Ds.StencilEnable) {
+      RbStencilCtl = A6XX_RB_STENCIL_CNTL_STENCIL_ENABLE | A6XX_RB_STENCIL_CNTL_STENCIL_ENABLE_BF |
+                     A6XX_RB_STENCIL_CNTL_STENCIL_READ | A6XX_RB_STENCIL_CNTL_FUNC (ToA6xxCompareFunc (Ds.Front.Func)) |
+                     A6XX_RB_STENCIL_CNTL_FAIL (ToA6xxStencilOp (Ds.Front.Fail)) |
+                     A6XX_RB_STENCIL_CNTL_ZPASS (ToA6xxStencilOp (Ds.Front.Pass)) |
+                     A6XX_RB_STENCIL_CNTL_ZFAIL (ToA6xxStencilOp (Ds.Front.DepthFail)) |
+                     A6XX_RB_STENCIL_CNTL_FUNC_BF (ToA6xxCompareFunc (Ds.Back.Func)) |
+                     A6XX_RB_STENCIL_CNTL_FAIL_BF (ToA6xxStencilOp (Ds.Back.Fail)) |
+                     A6XX_RB_STENCIL_CNTL_ZPASS_BF (ToA6xxStencilOp (Ds.Back.Pass)) |
+                     A6XX_RB_STENCIL_CNTL_ZFAIL_BF (ToA6xxStencilOp (Ds.Back.DepthFail));
+      GrasStCtl    = A6XX_GRAS_SU_STENCIL_CNTL_STENCIL_ENABLE;
+    }
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_CNTL, RbStencilCtl);
+    Cs.EmitReg (REG_A6XX_GRAS_SU_STENCIL_CNTL, GrasStCtl);
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_REF_CNTL,
+                A6XX_RB_STENCIL_REF_CNTL_REF (Ds.StencilRefFront) | A6XX_RB_STENCIL_REF_CNTL_BFREF (Ds.StencilRefBack));
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_MASK,
+                A6XX_RB_STENCIL_MASK_MASK (Ds.Front.ReadMask) | A6XX_RB_STENCIL_MASK_BFMASK (Ds.Back.ReadMask));
+    Cs.EmitReg (REG_A6XX_RB_STENCIL_WRITE_MASK, A6XX_RB_STENCIL_WRITE_MASK_WRMASK (Ds.Front.WriteMask) |
+                                                  A6XX_RB_STENCIL_WRITE_MASK_BFWRMASK (Ds.Back.WriteMask));
 
     // ---- Vertex Shader Program State ----
     uint32_t VsConstLen = std::max<uint32_t> (Vs.ConstLenVec4, 4u);
+    uint32_t VsNumTex   = CountStageTextures (Draw.VsTextures);
+    uint32_t VsNumSamp  = CountStageSamplers (Vs, Draw.VsSamplers);
     Cs.EmitReg (REG_A6XX_SP_VS_CONST_CONFIG,
                 A6XX_SP_VS_CONST_CONFIG_CONSTLEN (VsConstLen) | A6XX_SP_VS_CONST_CONFIG_ENABLED);
-    Cs.EmitReg (REG_A6XX_SP_VS_CONFIG, A6XX_SP_VS_CONFIG_ENABLED);
+    Cs.EmitReg (REG_A6XX_SP_VS_CONFIG,
+                A6XX_SP_VS_CONFIG_ENABLED | A6XX_SP_VS_CONFIG_NTEX (VsNumTex) | A6XX_SP_VS_CONFIG_NSAMP (VsNumSamp));
     Cs.EmitReg (REG_A6XX_SP_VS_CNTL_0, A6XX_SP_VS_CNTL_0_HALFREGFOOTPRINT (Vs.HalfRegCount) |
                                          A6XX_SP_VS_CNTL_0_FULLREGFOOTPRINT (Vs.FullRegCount) |
                                          A6XX_SP_VS_CNTL_0_BRANCHSTACK (Vs.BranchStack) |
@@ -1042,18 +1659,116 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       Cs.EmitReg (REG_A6XX_SP_VS_VPC_DEST (i), V);
     }
 
-    // VFD system values (vertex_id / instance_id).
+    // VFD vertex fetch (stage_in) + system values (vertex_id / instance_id).
     uint8_t VertexIdReg   = kInvalidReg;
     uint8_t InstanceIdReg = kInvalidReg;
+    struct VfdAttrEmit {
+      uint32_t         VfdBufIdx;
+      uint32_t         Offset;
+      enum a6xx_format Fmt;
+      bool             IsFloat;
+      bool             Instanced;
+      uint32_t         StepRate;
+      uint8_t          RegId;
+      uint8_t          CompMask;
+    };
+    struct VfdBufEmit {
+      uint64_t GpuIova;
+      uint32_t SizeBytes;
+      uint32_t Stride;
+    };
+    std::vector<VfdBufEmit>                VfdBufs;
+    std::unordered_map<uint32_t, uint32_t> MetalBufToVfdBuf;
+    std::vector<VfdAttrEmit>               VfdAttrs;
+
     for (const auto &In : Vs.Inputs) {
-      if (In.SysVal && (In.Slot == SYSTEM_VALUE_VERTEX_ID)) {
-        VertexIdReg = In.RegId;
-      } else if (In.SysVal && (In.Slot == SYSTEM_VALUE_INSTANCE_ID)) {
-        InstanceIdReg = In.RegId;
+      if (In.SysVal) {
+        if (In.Slot == SYSTEM_VALUE_VERTEX_ID) {
+          VertexIdReg = In.RegId;
+        } else if (In.Slot == SYSTEM_VALUE_INSTANCE_ID) {
+          InstanceIdReg = In.RegId;
+        }
+        continue;
+      }
+      if (In.Slot < VERT_ATTRIB_GENERIC0) {
+        continue;
+      }
+      uint32_t                AttrIdx  = In.Slot - VERT_ATTRIB_GENERIC0;
+      const AcVertexAttrDesc *AttrDesc = nullptr;
+      for (const auto &A : Draw.VertexAttrs) {
+        if (A.AttrIndex == AttrIdx) {
+          AttrDesc = &A;
+          break;
+        }
+      }
+      if (AttrDesc == nullptr) {
+        continue;
+      }
+      enum a6xx_format HwFmt   = FMT6_32_32_32_32_FLOAT;
+      bool             IsFloat = true;
+      if (!ToA6xxVertexFormat (AttrDesc->Format, &HwFmt, &IsFloat)) {
+        continue;
+      }
+      const AcBufferBinding *BufBind = nullptr;
+      for (const auto &B : Draw.VsBuffers) {
+        if (B.Slot == AttrDesc->BufferIndex) {
+          BufBind = &B;
+          break;
+        }
+      }
+      if ((BufBind == nullptr) || (BufBind->GpuIova == 0ULL)) {
+        continue;
+      }
+      const AcVertexLayoutDesc *Layout = nullptr;
+      for (const auto &L : Draw.VertexLayouts) {
+        if (L.BufferIndex == AttrDesc->BufferIndex) {
+          Layout = &L;
+          break;
+        }
+      }
+      uint32_t Stride    = (Layout != nullptr) ? Layout->Stride : 0u;
+      bool     Instanced = (Layout != nullptr) ? Layout->Instanced : false;
+      uint32_t StepRate  = (Layout != nullptr && Layout->StepRate > 0u) ? Layout->StepRate : 1u;
+
+      uint32_t VfdBufIdx = 0u;
+      auto     Bit       = MetalBufToVfdBuf.find (AttrDesc->BufferIndex);
+      if (Bit != MetalBufToVfdBuf.end ()) {
+        VfdBufIdx = Bit->second;
+      } else {
+        if (VfdBufs.size () >= 32u) {
+          continue;
+        }
+        VfdBufIdx                               = static_cast<uint32_t> (VfdBufs.size ());
+        MetalBufToVfdBuf[AttrDesc->BufferIndex] = VfdBufIdx;
+        uint32_t BufSz                          = (BufBind->SizeBytes > 0u) ? BufBind->SizeBytes : 0x10000000u;
+        VfdBufs.push_back ({BufBind->GpuIova, BufSz, Stride});
+      }
+      if (VfdAttrs.size () < 32u) {
+        uint8_t Mask = (In.CompMask != 0u) ? In.CompMask : 0xFu;
+        VfdAttrs.push_back ({VfdBufIdx, AttrDesc->Offset, HwFmt, IsFloat, Instanced, StepRate, In.RegId, Mask});
       }
     }
+
+    for (uint32_t i = 0; i < static_cast<uint32_t> (VfdBufs.size ()); ++i) {
+      Cs.Pkt4 (REG_A6XX_VFD_VERTEX_BUFFER_BASE (i), 4u);
+      Cs.Emit64 (VfdBufs[i].GpuIova);
+      Cs.Emit (VfdBufs[i].SizeBytes);
+      Cs.Emit (VfdBufs[i].Stride);
+    }
+    uint32_t NumFetch = static_cast<uint32_t> (VfdAttrs.size ());
+    for (uint32_t i = 0; i < NumFetch; ++i) {
+      const auto &F = VfdAttrs[i];
+      Cs.Pkt4 (REG_A6XX_VFD_FETCH_INSTR_INSTR (i), 2u);
+      Cs.Emit (A6XX_VFD_FETCH_INSTR_INSTR_IDX (F.VfdBufIdx) | A6XX_VFD_FETCH_INSTR_INSTR_OFFSET (F.Offset) |
+               (F.Instanced ? A6XX_VFD_FETCH_INSTR_INSTR_INSTANCED : 0u) | A6XX_VFD_FETCH_INSTR_INSTR_FORMAT (F.Fmt) |
+               A6XX_VFD_FETCH_INSTR_INSTR_SWAP (WZYX) | (F.IsFloat ? A6XX_VFD_FETCH_INSTR_INSTR_FLOAT : 0u));
+      Cs.Emit (F.Instanced ? F.StepRate : 1u);
+      Cs.EmitReg (REG_A6XX_VFD_DEST_CNTL_INSTR (i),
+                  A6XX_VFD_DEST_CNTL_INSTR_WRITEMASK (F.CompMask) | A6XX_VFD_DEST_CNTL_INSTR_REGID (F.RegId));
+    }
+
     Cs.Pkt4 (REG_A6XX_VFD_CNTL_0, 7u);
-    Cs.Emit (A6XX_VFD_CNTL_0_FETCH_CNT (0u) | A6XX_VFD_CNTL_0_DECODE_CNT (0u));
+    Cs.Emit (A6XX_VFD_CNTL_0_FETCH_CNT (NumFetch) | A6XX_VFD_CNTL_0_DECODE_CNT (NumFetch));
     Cs.Emit (A6XX_VFD_CNTL_1_REGID4VTX (VertexIdReg) | A6XX_VFD_CNTL_1_REGID4INST (InstanceIdReg) |
              A6XX_VFD_CNTL_1_REGID4PRIMID (kInvalidReg) | A6XX_VFD_CNTL_1_REGID4VIEWID (kInvalidReg));
     Cs.Emit (A6XX_VFD_CNTL_2_REGID_HSRELPATCHID (kInvalidReg) | A6XX_VFD_CNTL_2_REGID_INVOCATIONID (kInvalidReg));
@@ -1111,21 +1826,23 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL,
                 A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_WAVE_CNTL_VARYINGS : 0u));
 
-    // FS color0 output register routing.
-    uint8_t Color0Reg  = 0u;
-    bool    Color0Half = false;
-    for (const auto &Out : Fs.Outputs) {
-      if (Out.Slot == FRAG_RESULT_DATA0) {
-        Color0Reg  = Out.RegId;
-        Color0Half = Out.Half;
-        break;
-      }
-    }
-    Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_CNTL, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID (kInvalidReg) |
+    // FS color0..3 & depth output register routing.
+    Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_CNTL, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID (DepthOutReg) |
                                               A6XX_SP_PS_OUTPUT_CNTL_SAMPMASK_REGID (kInvalidReg) |
                                               A6XX_SP_PS_OUTPUT_CNTL_STENCILREF_REGID (kInvalidReg));
-    Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_REG (0u),
-                A6XX_SP_PS_OUTPUT_REG_REGID (Color0Reg) | (Color0Half ? A6XX_SP_PS_OUTPUT_REG_HALF_PRECISION : 0u));
+    for (uint32_t rt = 0; rt < std::max<uint32_t> (NumRts, 1u); ++rt) {
+      uint8_t RtReg  = 0u;
+      bool    RtHalf = false;
+      for (const auto &Out : Fs.Outputs) {
+        if (Out.Slot == static_cast<uint32_t> (FRAG_RESULT_DATA0 + rt)) {
+          RtReg  = Out.RegId;
+          RtHalf = Out.Half;
+          break;
+        }
+      }
+      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_REG (rt),
+                  A6XX_SP_PS_OUTPUT_REG_REGID (RtReg) | (RtHalf ? A6XX_SP_PS_OUTPUT_REG_HALF_PRECISION : 0u));
+    }
 
     // FS input barycentric & sysval registers (SP_REG_PROG_ID_0..2, RB_INTERP_CNTL, GRAS_CL_INTERP_CNTL, VPC_PS_CNTL).
     uint8_t IjPerspPixel = Fs.IjRegId[0];
@@ -1153,7 +1870,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, InterpCntl);
     Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
                 Fs.UsesFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u);
-    Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, (Fs.HasKill ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
+    Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, ((Fs.HasKill || FsWritesZ) ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
     Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
                                         ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) |
                                         A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
@@ -1192,6 +1909,11 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, OutError)) {
       return false;
     }
+    if (!UploadStageTexturesAndSamplers (Cs, Pool, Vs, Draw.VsTextures, Draw.VsSamplers, CP_LOAD_STATE6_GEOM,
+                                         SB6_VS_TEX, REG_A6XX_SP_VS_TEXMEMOBJ_BASE, REG_A6XX_SP_VS_SAMPLER_BASE,
+                                         OutError)) {
+      return false;
+    }
     if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, OutError)) {
       return false;
     }
@@ -1224,14 +1946,23 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
   }
 
-  // 5. End-of-pass CCU color flush & UCHE flush to DRAM so CPU readback sees rendered pixels immediately.
+  // 5. End-of-pass CCU color/depth flush & UCHE flush to DRAM so CPU readback sees rendered pixels immediately.
   Cs.EmitWaitForIdle ();
   if (Pass.ScratchTsIova != 0ULL) {
-    Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 2u);
-    Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    if (!Rts.empty ()) {
+      Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 2u);
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    }
+    if (HasDepth || HasStencil) {
+      Cs.EmitEventWriteTs (PC_CCU_FLUSH_DEPTH_TS, Pass.ScratchTsIova + 8ULL, 2u);
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
+    }
     Cs.EmitEventWriteTs (CACHE_FLUSH_TS, Pass.ScratchTsIova + 16ULL, 3u);
   } else {
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    if (HasDepth || HasStencil) {
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
+    }
     Cs.EmitEventWrite (CACHE_FLUSH);
   }
   Cs.EmitWaitMemWrites ();

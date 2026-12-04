@@ -85,9 +85,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
     }
 
     case AcAdreno::AcCommandOpKind::WaitEvent: {
-      if ((Op.EventObj != nil) && [Op.EventObj conformsToProtocol:@protocol (MTLSharedEvent)]) {
+      if ((Op.EventObj != nil) && [Op.EventObj respondsToSelector:@selector (signaledValue)]) {
         id<MTLSharedEvent> Ev = static_cast<id<MTLSharedEvent>> (Op.EventObj);
-        for (uint32_t Spin = 0; (Ev.signaledValue < Op.EventValue) && (Spin < 10000u); ++Spin) {
+        for (uint32_t Spin = 0; (Ev.signaledValue < Op.EventValue) && (Spin < 20000u); ++Spin) {
           usleep (100u);
         }
       }
@@ -95,7 +95,8 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
     }
 
     case AcAdreno::AcCommandOpKind::SignalEvent: {
-      if ((Op.EventObj != nil) && [Op.EventObj conformsToProtocol:@protocol (MTLSharedEvent)]) {
+      if ((Op.EventObj != nil) && [Op.EventObj respondsToSelector:@selector (signaledValue)] &&
+          [Op.EventObj respondsToSelector:@selector (setSignaledValue:)]) {
         id<MTLSharedEvent> Ev = static_cast<id<MTLSharedEvent>> (Op.EventObj);
         if (Ev.signaledValue < Op.EventValue) {
           Ev.signaledValue = Op.EventValue;
@@ -163,8 +164,121 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
     std::unique_ptr<AcAdreno::AcCommandPoolEntry> Pool      = [Cb detachCommandPool];
     std::vector<AcAdreno::AcCommandOp>            Ops       = [Cb commandOps];
     std::vector<AcAdreno::AcTrackedBuffer>        Tracked   = [Cb trackedBuffers];
-    NSError                                      *SubmitErr = nil;
-    uint64_t                                      LastFence = 0ULL;
+
+    bool HasAsyncEvent = false;
+    for (const auto &Op : Ops) {
+      if ((Op.Kind == AcAdreno::AcCommandOpKind::WaitEvent) || (Op.Kind == AcAdreno::AcCommandOpKind::SignalEvent)) {
+        HasAsyncEvent = true;
+        break;
+      }
+    }
+
+    if (HasAsyncEvent) {
+      // Run event-synchronized command buffers asynchronously on the serial worker queue so
+      // submitCommandBuffers:count: never blocks or deadlocks cross-queue MTLSharedEvent waits.
+      AcAdreno::AcCommandPoolEntry *RawPool   = Pool.release ();
+      auto                          SharedOps = std::make_shared<std::vector<AcAdreno::AcCommandOp>> (std::move (Ops));
+      auto SharedTracked = std::make_shared<std::vector<AcAdreno::AcTrackedBuffer>> (std::move (Tracked));
+
+      dispatch_async (_completionWorker, ^{
+        NSError *ExecErr   = nil;
+        uint64_t LastFence = 0ULL;
+
+        {
+          std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+          for (const auto &Tb : *SharedTracked) {
+            if ((Tb.Handle != 0u) && (Tb.Size > 0u)) {
+              [_device kmd]->FlushCache (Tb.Handle, 0u, Tb.Size, false);
+            }
+          }
+          if ((RawPool != nullptr) && (RawPool->Backing.Handle != 0u) && (RawPool->Pool.GetUsedBytes () > 0u)) {
+            [_device kmd]->FlushCache (RawPool->Backing.Handle, 0u, RawPool->Pool.GetUsedBytes (), false);
+          }
+        }
+
+        std::vector<AcAdrenoIbEntry> Batch;
+        auto                         FlushBatch = [&] (bool WaitAfter) -> bool {
+          if (Batch.empty ()) {
+            return true;
+          }
+          uint64_t Fence = 0ULL;
+          bool     Ok    = false;
+          {
+            std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+            Ok = [_device kmd]->SubmitIBs (Batch.data (), static_cast<uint32_t> (Batch.size ()), WaitAfter, &Fence);
+          }
+          Batch.clear ();
+          if (!Ok) {
+            ExecErr = AcAdreno::AcMakeMetalError (10, "AcQcomAdreno SubmitIBs failed");
+            return false;
+          }
+          LastFence = Fence;
+          return true;
+        };
+
+        for (const auto &Op : *SharedOps) {
+          if (ExecErr != nil) {
+            break;
+          }
+          if (Op.Kind == AcAdreno::AcCommandOpKind::GpuIb) {
+            AcAdrenoIbEntry Entry = {Op.IbIova, Op.IbDwords, 0u};
+            Batch.push_back (Entry);
+            if (Batch.size () >= kAcAdrenoMaxBatchIBs) {
+              if (!FlushBatch (false)) {
+                break;
+              }
+            }
+          } else {
+            if (!FlushBatch (true)) {
+              break;
+            }
+            if (LastFence != 0ULL) {
+              std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+              [_device kmd]->WaitFence (LastFence, 10000u);
+              LastFence = 0ULL;
+            }
+            ExecuteHostBlitOp (_device, Op);
+          }
+        }
+        if (ExecErr == nil) {
+          FlushBatch (false);
+        }
+
+        uint64_t SchedEnd = mach_absolute_time ();
+        [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:ExecErr];
+
+        if ((ExecErr == nil) && (LastFence != 0ULL)) {
+          bool WaitOk = false;
+          {
+            std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+            WaitOk = [_device kmd]->WaitFence (LastFence, 10000u);
+          }
+          if (!WaitOk) {
+            ExecErr = AcAdreno::AcMakeMetalError (11, "AcQcomAdreno WaitFence timed out");
+          }
+        }
+
+        {
+          std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+          for (const auto &Tb : *SharedTracked) {
+            if (Tb.Modified && (Tb.Handle != 0u) && (Tb.Size > 0u)) {
+              [_device kmd]->FlushCache (Tb.Handle, 0u, Tb.Size, true);
+            }
+          }
+        }
+
+        if (RawPool != nullptr) {
+          [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
+        }
+
+        uint64_t EndTime = mach_absolute_time ();
+        [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:ExecErr];
+      });
+      continue;
+    }
+
+    NSError *SubmitErr = nil;
+    uint64_t LastFence = 0ULL;
 
     // Clean CPU caches for all shared/IOSurface inputs and the command buffer's IB pool.
     {

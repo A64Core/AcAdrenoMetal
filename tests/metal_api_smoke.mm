@@ -487,8 +487,143 @@ Test6BlitAndStress (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibrary>
     return false;
   }
 
-  printf ("[6/6 Blit + Stress] PASS (fill/copy/A2D-tex ok, %d/%d frames scheduled & completed)\n",
+  printf ("[6/7 Blit + Stress] PASS (fill/copy/A2D-tex ok, %d/%d frames scheduled & completed)\n",
           CompletedCount->load (), kFrames);
+  return true;
+}
+
+bool
+Test7DesktopFeatures (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibrary> Lib)
+{
+  // 1. [[stage_in]] MTLVertexDescriptor + Alpha Blending (red 50% over blue clear -> purple).
+  id<MTLFunction> VsFn = [Lib newFunctionWithName:@"stage_in_vs"];
+  id<MTLFunction> FsFn = [Lib newFunctionWithName:@"stage_in_fs"];
+  if ((VsFn == nil) || (FsFn == nil)) {
+    fprintf (stderr, "[7/7 Desktop Features] FAIL: missing stage_in_vs or stage_in_fs\n");
+    return false;
+  }
+
+  MTLVertexDescriptor *Vd      = [MTLVertexDescriptor vertexDescriptor];
+  Vd.attributes[0].format      = MTLVertexFormatFloat2;
+  Vd.attributes[0].offset      = 0u;
+  Vd.attributes[0].bufferIndex = 0u;
+  Vd.attributes[1].format      = MTLVertexFormatFloat4;
+  Vd.attributes[1].offset      = 8u;
+  Vd.attributes[1].bufferIndex = 0u;
+  Vd.layouts[0].stride         = 24u;
+  Vd.layouts[0].stepFunction   = MTLVertexStepFunctionPerVertex;
+
+  MTLRenderPipelineDescriptor *PipeDesc                    = [[MTLRenderPipelineDescriptor alloc] init];
+  PipeDesc.vertexFunction                                  = VsFn;
+  PipeDesc.fragmentFunction                                = FsFn;
+  PipeDesc.vertexDescriptor                                = Vd;
+  PipeDesc.colorAttachments[0].pixelFormat                 = MTLPixelFormatBGRA8Unorm;
+  PipeDesc.colorAttachments[0].blendingEnabled             = YES;
+  PipeDesc.colorAttachments[0].sourceRGBBlendFactor        = MTLBlendFactorSourceAlpha;
+  PipeDesc.colorAttachments[0].destinationRGBBlendFactor   = MTLBlendFactorOneMinusSourceAlpha;
+  PipeDesc.colorAttachments[0].rgbBlendOperation           = MTLBlendOperationAdd;
+  PipeDesc.colorAttachments[0].sourceAlphaBlendFactor      = MTLBlendFactorOne;
+  PipeDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorZero;
+  PipeDesc.colorAttachments[0].alphaBlendOperation         = MTLBlendOperationAdd;
+  NSError                   *Err                           = nil;
+  id<MTLRenderPipelineState> Pso = [Dev newRenderPipelineStateWithDescriptor:PipeDesc error:&Err];
+  if (Pso == nil) {
+    fprintf (stderr, "[7/7 Desktop Features] FAIL: stage_in PSO error: %s\n",
+             Err ? [[Err localizedDescription] UTF8String] : "unknown");
+    return false;
+  }
+
+  struct Vert {
+    float x, y;
+    float r, g, b, a;
+  };
+  static const Vert kVerts[6] = {
+    {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 0.5f}, {1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 0.5f},
+    {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.5f},   {-1.0f, -1.0f, 1.0f, 0.0f, 0.0f, 0.5f},
+    {1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.5f},   {-1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.5f},
+  };
+  id<MTLBuffer> VBuf = [Dev newBufferWithBytes:kVerts length:sizeof (kVerts) options:MTLResourceStorageModeShared];
+
+  MTLTextureDescriptor *TexDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                     width:kWidth
+                                                                                    height:kHeight
+                                                                                 mipmapped:NO];
+  TexDesc.usage                 = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+  TexDesc.storageMode           = MTLStorageModeShared;
+  id<MTLTexture> Rt             = [Dev newTextureWithDescriptor:TexDesc];
+  id<MTLTexture> OutTex         = [Dev newTextureWithDescriptor:TexDesc];
+
+  MTLRenderPassDescriptor *RpDesc        = [MTLRenderPassDescriptor renderPassDescriptor];
+  RpDesc.colorAttachments[0].texture     = Rt;
+  RpDesc.colorAttachments[0].loadAction  = MTLLoadActionClear;
+  RpDesc.colorAttachments[0].storeAction = MTLStoreActionStore;
+  RpDesc.colorAttachments[0].clearColor  = MTLClearColorMake (0.0, 0.0, 1.0, 1.0);
+
+  // 2. Chain render -> compute texture read/write via async MTLSharedEvent.
+  id<MTLSharedEvent>          Ev    = [Dev newSharedEvent];
+  id<MTLFunction>             Rw    = [Lib newFunctionWithName:@"tex_rw_cs"];
+  id<MTLComputePipelineState> RwPso = (Rw != nil) ? [Dev newComputePipelineStateWithFunction:Rw error:&Err] : nil;
+  if (RwPso == nil) {
+    fprintf (stderr, "[7/7 Desktop Features] FAIL: tex_rw_cs PSO error: %s\n",
+             Err ? [[Err localizedDescription] UTF8String] : "unknown");
+    return false;
+  }
+
+  id<MTLCommandBuffer>        Cb1 = [Queue commandBuffer];
+  id<MTLRenderCommandEncoder> Enc = [Cb1 renderCommandEncoderWithDescriptor:RpDesc];
+  [Enc setRenderPipelineState:Pso];
+  [Enc setVertexBuffer:VBuf offset:0u atIndex:0u];
+  [Enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0u vertexCount:6u];
+  [Enc endEncoding];
+  if (Ev != nil) {
+    [Cb1 encodeSignalEvent:Ev value:1u];
+  }
+  [Cb1 commit];
+
+  id<MTLCommandBuffer> Cb2 = [Queue commandBuffer];
+  if (Ev != nil) {
+    [Cb2 encodeWaitForEvent:Ev value:1u];
+  }
+  id<MTLComputeCommandEncoder> CEnc = [Cb2 computeCommandEncoder];
+  [CEnc setComputePipelineState:RwPso];
+  [CEnc setTexture:Rt atIndex:0u];
+  [CEnc setTexture:OutTex atIndex:1u];
+  [CEnc dispatchThreadgroups:MTLSizeMake (kWidth / 8u, kHeight / 8u, 1u)
+       threadsPerThreadgroup:MTLSizeMake (8u, 8u, 1u)];
+  [CEnc endEncoding];
+  [Cb2 commit];
+  [Cb2 waitUntilCompleted];
+
+  std::vector<uint32_t> RtPix (kWidth * kHeight, 0u);
+  [Rt getBytes:RtPix.data ()
+    bytesPerRow:(kWidth * sizeof (uint32_t))
+     fromRegion:MTLRegionMake2D (0u, 0u, kWidth, kHeight)
+    mipmapLevel:0u];
+  uint32_t Blended = RtPix[(kHeight / 2u) * kWidth + (kWidth / 2u)];
+  uint8_t  B       = static_cast<uint8_t> (Blended & 0xFFu);
+  uint8_t  G       = static_cast<uint8_t> ((Blended >> 8) & 0xFFu);
+  uint8_t  R       = static_cast<uint8_t> ((Blended >> 16) & 0xFFu);
+  if ((R < 110u) || (R > 145u) || (G > 10u) || (B < 110u) || (B > 145u)) {
+    fprintf (stderr, "[7/7 Desktop Features] FAIL: stage_in+blend pixel=0x%08x (R=%u G=%u B=%u expected ~128,0,128)\n",
+             Blended, R, G, B);
+    return false;
+  }
+
+  std::vector<uint32_t> OutPix (kWidth * kHeight, 0u);
+  [OutTex getBytes:OutPix.data ()
+       bytesPerRow:(kWidth * sizeof (uint32_t))
+        fromRegion:MTLRegionMake2D (0u, 0u, kWidth, kHeight)
+       mipmapLevel:0u];
+  uint32_t Swapped = OutPix[(kHeight / 2u) * kWidth + (kWidth / 2u)];
+  uint8_t  SB      = static_cast<uint8_t> (Swapped & 0xFFu);
+  uint8_t  SR      = static_cast<uint8_t> ((Swapped >> 16) & 0xFFu);
+  if ((SR < 110u) || (SR > 145u) || (SB < 110u) || (SB > 145u)) {
+    fprintf (stderr, "[7/7 Desktop Features] FAIL: compute tex_rw pixel=0x%08x expected ~0x80800080\n", Swapped);
+    return false;
+  }
+
+  printf ("[7/7 Desktop Features] PASS (stage_in+blend=0x%08x, cs_uav=0x%08x, sharedEvent=%llu)\n", Blended, Swapped,
+          Ev ? static_cast<unsigned long long> (Ev.signaledValue) : 0ULL);
   return true;
 }
 
@@ -524,6 +659,7 @@ main ()
     Ok      = Test4RenderTextured (Dev, Queue, Lib) && Ok;
     Ok      = Test5IOSurfaceZeroCopy (Dev, Queue, Lib) && Ok;
     Ok      = Test6BlitAndStress (Dev, Queue, Lib) && Ok;
+    Ok      = Test7DesktopFeatures (Dev, Queue, Lib) && Ok;
     return Ok ? 0 : 1;
   }
 }

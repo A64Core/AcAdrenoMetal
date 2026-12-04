@@ -162,6 +162,12 @@ AcIr3Compiler::AcIr3Compiler (uint64_t ChipId) : mChipId (ChipId)
 
   struct ir3_compiler_options CompOpts = {};
   mCompiler                            = ir3_compiler_create (nullptr, mDevId, mDevInfo, &CompOpts);
+  if (mCompiler != nullptr) {
+    // Cap variable-workgroup-size compute shader worst-case occupancy to 256 threads
+    // (4 waves at 64-wide, 2 waves at 128-wide) so shaders with workgroup barriers
+    // and deep branchstacks always fit concurrently on A6xx SPs.
+    mCompiler->max_variable_workgroup_size = 256u;
+  }
 }
 
 AcIr3Compiler::~AcIr3Compiler ()

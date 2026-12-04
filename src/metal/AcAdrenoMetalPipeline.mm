@@ -49,7 +49,7 @@
 
 - (NSUInteger)maxTotalThreadsPerThreadgroup
 {
-  return 1024u;
+  return 256u;
 }
 
 - (NSUInteger)threadExecutionWidth
@@ -74,6 +74,9 @@
   BOOL                                        _blendEnable;
   uint8_t                                     _writeMask;
   MTLPixelFormat                              _color0PixelFormat;
+  AcAdreno::AcBlendAttachmentDesc             _blendAttachments[4];
+  std::vector<AcAdreno::AcVertexAttrDesc>     _vertexAttrs;
+  std::vector<AcAdreno::AcVertexLayoutDesc>   _vertexLayouts;
 }
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
@@ -112,10 +115,54 @@
     }
   }
 
+  for (uint32_t rt = 0; rt < 4u; ++rt) {
+    MTLRenderPipelineColorAttachmentDescriptor *Att = descriptor.colorAttachments[rt];
+    AcAdreno::AcBlendAttachmentDesc             Desc;
+    if (Att != nil) {
+      Desc.Enable    = Att.blendingEnabled ? true : false;
+      Desc.RgbSrc    = AcAdreno::AcBlendFactorFromMtl (Att.sourceRGBBlendFactor);
+      Desc.RgbDst    = AcAdreno::AcBlendFactorFromMtl (Att.destinationRGBBlendFactor);
+      Desc.RgbOp     = AcAdreno::AcBlendOpFromMtl (Att.rgbBlendOperation);
+      Desc.AlphaSrc  = AcAdreno::AcBlendFactorFromMtl (Att.sourceAlphaBlendFactor);
+      Desc.AlphaDst  = AcAdreno::AcBlendFactorFromMtl (Att.destinationAlphaBlendFactor);
+      Desc.AlphaOp   = AcAdreno::AcBlendOpFromMtl (Att.alphaBlendOperation);
+      Desc.WriteMask = static_cast<uint8_t> (Att.writeMask & 0xFu);
+    }
+    _blendAttachments[rt] = Desc;
+  }
+
   MTLRenderPipelineColorAttachmentDescriptor *Att0 = descriptor.colorAttachments[0];
   _blendEnable                                     = (Att0 != nil) ? Att0.blendingEnabled : NO;
   _writeMask         = (Att0 != nil) ? static_cast<uint8_t> (Att0.writeMask & 0xFu) : 0xFu;
   _color0PixelFormat = (Att0 != nil) ? Att0.pixelFormat : MTLPixelFormatBGRA8Unorm;
+
+  MTLVertexDescriptor *Vd = descriptor.vertexDescriptor;
+  if (Vd != nil) {
+    for (uint32_t i = 0; i < 31u; ++i) {
+      MTLVertexAttributeDescriptor *Attr = Vd.attributes[i];
+      if ((Attr != nil) && (Attr.format != MTLVertexFormatInvalid)) {
+        AcAdreno::AcVertexFormat Fmt = AcAdreno::AcVertexFormatFromMtl (Attr.format);
+        if (Fmt != AcAdreno::AcVertexFormat::Invalid) {
+          AcAdreno::AcVertexAttrDesc A;
+          A.AttrIndex   = i;
+          A.BufferIndex = static_cast<uint32_t> (Attr.bufferIndex);
+          A.Offset      = static_cast<uint32_t> (Attr.offset);
+          A.Format      = Fmt;
+          _vertexAttrs.push_back (A);
+        }
+      }
+      MTLVertexBufferLayoutDescriptor *Layout = Vd.layouts[i];
+      if ((Layout != nil) && (Layout.stride > 0u)) {
+        AcAdreno::AcVertexLayoutDesc L;
+        L.BufferIndex = i;
+        L.Stride      = static_cast<uint32_t> (Layout.stride);
+        L.Instanced   = (Layout.stepFunction == MTLVertexStepFunctionPerInstance);
+        L.StepRate    = (Layout.stepRate > 0u) ? static_cast<uint32_t> (Layout.stepRate) : 1u;
+        _vertexLayouts.push_back (L);
+      }
+    }
+  }
+
   return self;
 }
 
@@ -142,6 +189,21 @@
 - (MTLPixelFormat)color0PixelFormat
 {
   return _color0PixelFormat;
+}
+
+- (const AcAdreno::AcBlendAttachmentDesc &)blendAttachmentAtIndex:(uint32_t)index
+{
+  return _blendAttachments[(index < 4u) ? index : 0u];
+}
+
+- (const std::vector<AcAdreno::AcVertexAttrDesc> &)vertexAttrs
+{
+  return _vertexAttrs;
+}
+
+- (const std::vector<AcAdreno::AcVertexLayoutDesc> &)vertexLayouts
+{
+  return _vertexLayouts;
 }
 
 @end

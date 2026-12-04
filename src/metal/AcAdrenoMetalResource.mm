@@ -238,6 +238,8 @@
   MTLPurgeableState         _purgeableState;
   MTLTextureSwizzleChannels _swizzle;
   uint32_t                  _bytesPerRow;
+  uint32_t                  _bytesPerImage;
+  AcAdreno::AcTextureType   _adrenoTextureType;
 }
 
 + (void)load
@@ -251,6 +253,7 @@
   _pixelFormat        = descriptor.pixelFormat;
   _adrenoFormat       = AcAdreno::AcPixelFormatFromMtl (_pixelFormat);
   _textureType        = descriptor.textureType;
+  _adrenoTextureType  = AcAdreno::AcTextureTypeFromMtl (_textureType);
   _width              = std::max<NSUInteger> (descriptor.width, 1u);
   _height             = std::max<NSUInteger> (descriptor.height, 1u);
   _depth              = std::max<NSUInteger> (descriptor.depth, 1u);
@@ -279,9 +282,15 @@
   _device = device;
   [self initCommonFromDescriptor:descriptor];
 
-  uint32_t Bpp     = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
-  _bytesPerRow     = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
-  size_t AllocSize = std::max<size_t> (static_cast<size_t> (_bytesPerRow) * _height * _depth * _arrayLength, 64u);
+  uint32_t Bpp      = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
+  _bytesPerRow      = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
+  NSUInteger Slices = std::max<NSUInteger> (_depth * _arrayLength, 1u);
+  if (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) {
+    Slices = std::max<NSUInteger> (Slices, 6u);
+  }
+  size_t RawSlice  = static_cast<size_t> (_bytesPerRow) * _height;
+  _bytesPerImage   = static_cast<uint32_t> ((Slices > 1u) ? ((RawSlice + 4095u) & ~size_t (4095u)) : RawSlice);
+  size_t AllocSize = std::max<size_t> (static_cast<size_t> (_bytesPerImage) * Slices, 64u);
   bool   Uncached  = (_storageMode == MTLStorageModePrivate) || (_cpuCacheMode == MTLCPUCacheModeWriteCombined);
   {
     std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
@@ -335,6 +344,7 @@
     uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
     _bytesPerRow = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
   }
+  _bytesPerImage = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   return self;
 }
 
@@ -355,7 +365,8 @@
   _backingBuffer = buffer;
   _bufferOffset  = offset;
   [self initCommonFromDescriptor:descriptor];
-  _bytesPerRow = static_cast<uint32_t> (bytesPerRow);
+  _bytesPerRow   = static_cast<uint32_t> (bytesPerRow);
+  _bytesPerImage = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   return self;
 }
 
@@ -379,6 +390,7 @@
   _pixelFormat        = pixelFormat;
   _adrenoFormat       = AcAdreno::AcPixelFormatFromMtl (pixelFormat);
   _textureType        = textureType;
+  _adrenoTextureType  = AcAdreno::AcTextureTypeFromMtl (textureType);
   _width              = parent.width;
   _height             = parent.height;
   _depth              = parent.depth;
@@ -393,6 +405,7 @@
   _purgeableState     = MTLPurgeableStateNonVolatile;
   _swizzle            = swizzle;
   _bytesPerRow        = parent.bytesPerRow;
+  _bytesPerImage      = parent.bytesPerImage;
   return self;
 }
 
@@ -461,9 +474,19 @@
   return _bytesPerRow;
 }
 
+- (uint32_t)bytesPerImage
+{
+  return _bytesPerImage;
+}
+
 - (AcAdreno::AcPixelFormat)adrenoFormat
 {
   return _adrenoFormat;
+}
+
+- (AcAdreno::AcTextureType)adrenoTextureType
+{
+  return _adrenoTextureType;
 }
 
 - (BOOL)isSharedCoherent
@@ -685,11 +708,17 @@
   }
 
   if (DstBase != nullptr) {
-    const auto *Src = static_cast<const uint8_t *> (pixelBytes);
-    for (NSUInteger y = 0; y < region.size.height; ++y) {
-      size_t DstOff =
-        static_cast<size_t> (region.origin.y + y) * _bytesPerRow + static_cast<size_t> (region.origin.x) * Bpp;
-      std::memcpy (DstBase + DstOff, Src + y * SrcStride, RowBytes);
+    const auto *Src    = static_cast<const uint8_t *> (pixelBytes);
+    size_t SrcImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (SrcStride * region.size.height);
+    NSUInteger DepthCount  = std::max<NSUInteger> (region.size.depth, 1u);
+    size_t     DstSliceOff = static_cast<size_t> (slice) * _bytesPerImage;
+    for (NSUInteger z = 0; z < DepthCount; ++z) {
+      size_t DstZOff = DstSliceOff + static_cast<size_t> (region.origin.z + z) * _bytesPerImage;
+      for (NSUInteger y = 0; y < region.size.height; ++y) {
+        size_t DstOff = DstZOff + static_cast<size_t> (region.origin.y + y) * _bytesPerRow +
+                        static_cast<size_t> (region.origin.x) * Bpp;
+        std::memcpy (DstBase + DstOff, Src + z * SrcImgBytes + y * SrcStride, RowBytes);
+      }
     }
   }
 
@@ -747,11 +776,17 @@
   }
 
   if (SrcBase != nullptr) {
-    auto *Dst = static_cast<uint8_t *> (pixelBytes);
-    for (NSUInteger y = 0; y < region.size.height; ++y) {
-      size_t SrcOff =
-        static_cast<size_t> (region.origin.y + y) * _bytesPerRow + static_cast<size_t> (region.origin.x) * Bpp;
-      std::memcpy (Dst + y * DstStride, SrcBase + SrcOff, RowBytes);
+    auto  *Dst         = static_cast<uint8_t *> (pixelBytes);
+    size_t DstImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (DstStride * region.size.height);
+    NSUInteger DepthCount  = std::max<NSUInteger> (region.size.depth, 1u);
+    size_t     SrcSliceOff = static_cast<size_t> (slice) * _bytesPerImage;
+    for (NSUInteger z = 0; z < DepthCount; ++z) {
+      size_t SrcZOff = SrcSliceOff + static_cast<size_t> (region.origin.z + z) * _bytesPerImage;
+      for (NSUInteger y = 0; y < region.size.height; ++y) {
+        size_t SrcOff = SrcZOff + static_cast<size_t> (region.origin.y + y) * _bytesPerRow +
+                        static_cast<size_t> (region.origin.x) * Bpp;
+        std::memcpy (Dst + z * DstImgBytes + y * DstStride, SrcBase + SrcOff, RowBytes);
+      }
     }
   }
 
@@ -842,8 +877,9 @@
 // ============================================================================
 
 @implementation AcAdrenoMetalDepthStencilState {
-  MTLCompareFunction _depthCompareFunction;
-  BOOL               _depthWriteEnabled;
+  MTLCompareFunction           _depthCompareFunction;
+  BOOL                         _depthWriteEnabled;
+  AcAdreno::AcDepthStencilDesc _depthStencilDesc;
 }
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLDepthStencilDescriptor *)descriptor
@@ -852,8 +888,29 @@
   if (self == nil) {
     return nil;
   }
-  _depthCompareFunction = descriptor.depthCompareFunction;
-  _depthWriteEnabled    = descriptor.depthWriteEnabled;
+  _depthCompareFunction              = descriptor.depthCompareFunction;
+  _depthWriteEnabled                 = descriptor.depthWriteEnabled;
+  _depthStencilDesc.DepthCompare     = AcAdreno::AcCompareFuncFromMtl (_depthCompareFunction);
+  _depthStencilDesc.DepthWriteEnable = _depthWriteEnabled ? true : false;
+  _depthStencilDesc.DepthTestEnable =
+    (_depthCompareFunction != MTLCompareFunctionAlways) || _depthStencilDesc.DepthWriteEnable;
+
+  auto FillStencil = [] (MTLStencilDescriptor *Src, AcAdreno::AcStencilFaceDesc *Dst) -> bool {
+    if (Src == nil) {
+      return false;
+    }
+    Dst->Func      = AcAdreno::AcCompareFuncFromMtl (Src.stencilCompareFunction);
+    Dst->Fail      = AcAdreno::AcStencilOpFromMtl (Src.stencilFailureOperation);
+    Dst->DepthFail = AcAdreno::AcStencilOpFromMtl (Src.depthFailureOperation);
+    Dst->Pass      = AcAdreno::AcStencilOpFromMtl (Src.depthStencilPassOperation);
+    Dst->ReadMask  = static_cast<uint8_t> (Src.readMask & 0xFFu);
+    Dst->WriteMask = static_cast<uint8_t> (Src.writeMask & 0xFFu);
+    return (Dst->Func != AcAdreno::AcCompareFunc::Always) || (Dst->Fail != AcAdreno::AcStencilOp::Keep) ||
+           (Dst->DepthFail != AcAdreno::AcStencilOp::Keep) || (Dst->Pass != AcAdreno::AcStencilOp::Keep);
+  };
+  bool FrontEn                    = FillStencil (descriptor.frontFaceStencil, &_depthStencilDesc.Front);
+  bool BackEn                     = FillStencil (descriptor.backFaceStencil, &_depthStencilDesc.Back);
+  _depthStencilDesc.StencilEnable = FrontEn || BackEn;
   return self;
 }
 
@@ -865,6 +922,11 @@
 - (BOOL)depthWriteEnabled
 {
   return _depthWriteEnabled;
+}
+
+- (const AcAdreno::AcDepthStencilDesc &)depthStencilDesc
+{
+  return _depthStencilDesc;
 }
 
 @end

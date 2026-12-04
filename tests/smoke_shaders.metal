@@ -47,3 +47,38 @@ tex_constexpr_fs (VsOut in [[stage_in]], texture2d<float> tex [[texture (0)]])
   constexpr sampler s (coord::normalized, address::clamp_to_edge, filter::nearest);
   return tex.sample (s, in.texcoord);
 }
+
+struct StageInVert {
+  float2 position [[attribute (0)]];
+  float4 color [[attribute (1)]];
+};
+
+struct ColorVsOut {
+  float4 position [[position]];
+  float4 color [[user (color)]];
+};
+
+vertex ColorVsOut
+stage_in_vs (StageInVert in [[stage_in]])
+{
+  ColorVsOut out;
+  out.position = float4 (in.position, 0.0f, 1.0f);
+  out.color    = in.color;
+  return out;
+}
+
+fragment float4
+stage_in_fs (ColorVsOut in [[stage_in]])
+{
+  return in.color;
+}
+
+kernel void
+tex_rw_cs (texture2d<float, access::read> inTex [[texture (0)]], texture2d<float, access::write> outTex [[texture (1)]],
+           uint2 gid [[thread_position_in_grid]])
+{
+  if ((gid.x < outTex.get_width ()) && (gid.y < outTex.get_height ())) {
+    float4 c = inTex.read (gid);
+    outTex.write (float4 (c.b, c.g, c.r, c.a), gid);
+  }
+}

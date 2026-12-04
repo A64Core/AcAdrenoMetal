@@ -137,6 +137,51 @@ entry:
 !6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
 )IR";
 
+  // 4. Compute shader exercising AIR 2.9 read_sampler, atomics, pack/unpack, bit ops, and 16-bit shifts.
+  static const char kAir29ComputeIr[] = R"IR(
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+declare i32 @air.min.u.i32(i32, i32)
+declare <4 x float> @air.unpack.unorm4x8.v4f32(i32)
+declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
+declare float @air.fast_ldexp.f32(float, i32)
+declare i32 @air.reverse_bits.i32(i32)
+declare i32 @air.rotate.i32(i32, i32)
+declare float @air.simd_sum.f32(float)
+
+define void @air29_intrinsics_cs(ptr addrspace(1) %texIn, ptr addrspace(1) %texOut, ptr addrspace(1) %atomicBuf, <2 x i32> %gid) {
+entry:
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %rd = call { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1) %texIn, ptr addrspace(2) %rs, <2 x i32> %gid, <2 x i32> zeroinitializer, i32 0, i32 1)
+  %c0 = extractvalue { <4 x float>, i8 } %rd, 0
+  %x = extractelement <2 x i32> %gid, i32 0
+  %x16 = trunc i32 %x to i16
+  %sh16 = lshr i16 %x16, 2
+  %sh32 = zext i16 %sh16 to i32
+  %mn = call i32 @air.min.u.i32(i32 %sh32, i32 255)
+  %rb = call i32 @air.reverse_bits.i32(i32 %mn)
+  %rt = call i32 @air.rotate.i32(i32 %rb, i32 3)
+  %up = call <4 x float> @air.unpack.unorm4x8.v4f32(i32 %rt)
+  %r0 = extractelement <4 x float> %up, i32 0
+  %ld = call float @air.fast_ldexp.f32(float %r0, i32 1)
+  %sm = call float @air.simd_sum.f32(float %ld)
+  %c1 = insertelement <4 x float> %c0, float %sm, i32 0
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %texOut, <2 x i32> %gid, <4 x float> %c1, i32 0)
+  %old = call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %atomicBuf, i32 1, i32 0, i32 1, i1 true)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @air29_intrinsics_cs, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2"}
+)IR";
+
   struct Case {
     const char *Name;
     const char *Ir;
@@ -145,6 +190,7 @@ entry:
     {"vec_scale_add", kComputeIr},
     {"quad_vs", kVertexIr},
     {"quad_fs", kFragmentIr},
+    {"air29_intrinsics_cs", kAir29ComputeIr},
   };
 
   for (const auto &C : Cases) {

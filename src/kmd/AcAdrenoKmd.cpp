@@ -411,4 +411,27 @@ AcAdrenoKmd::Blit2D (const AcAdrenoBlit2DReq &Req, uint64_t *OutFence)
 #endif
 }
 
+bool
+AcAdrenoKmd::Log (const char *Message)
+{
+  if (!mOpen || (Message == nullptr)) {
+    return false;
+  }
+  size_t Len = std::strlen (Message);
+  if (Len == 0u) {
+    return true;
+  }
+  if (mOfflineMock) {
+    return true;
+  }
+#if defined(__APPLE__)
+  size_t        SendLen = (Len < 191u) ? Len : 191u;
+  kern_return_t Kr      = IOConnectCallStructMethod (static_cast<io_connect_t> (mConnect), kAcAdrenoMethodLog, Message,
+                                                     SendLen, nullptr, nullptr);
+  return Kr == KERN_SUCCESS;
+#else
+  return false;
+#endif
+}
+
 } // namespace AcAdreno

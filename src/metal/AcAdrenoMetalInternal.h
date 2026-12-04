@@ -72,6 +72,12 @@ struct AcCommandOp {
 
 AcPixelFormat    AcPixelFormatFromMtl (MTLPixelFormat Fmt);
 bool             AcPixelFormatIsSupported (MTLPixelFormat Fmt);
+AcTextureType    AcTextureTypeFromMtl (MTLTextureType Type);
+AcCompareFunc    AcCompareFuncFromMtl (MTLCompareFunction Fn);
+AcStencilOp      AcStencilOpFromMtl (MTLStencilOperation Op);
+AcBlendFactor    AcBlendFactorFromMtl (MTLBlendFactor Factor);
+AcBlendOp        AcBlendOpFromMtl (MTLBlendOperation Op);
+AcVertexFormat   AcVertexFormatFromMtl (MTLVertexFormat Fmt);
 AcAirSamplerDesc AcSamplerDescFromMtl (MTLSamplerDescriptor *Desc);
 NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
 
@@ -129,7 +135,9 @@ NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
 @property (readonly, nonatomic) uint8_t                *cpuPtr;
 @property (readonly, nonatomic) uint64_t                backingSize;
 @property (readonly, nonatomic) uint32_t                bytesPerRow;
+@property (readonly, nonatomic) uint32_t                bytesPerImage;
 @property (readonly, nonatomic) AcAdreno::AcPixelFormat adrenoFormat;
+@property (readonly, nonatomic) AcAdreno::AcTextureType adrenoTextureType;
 @property (readonly, nonatomic) BOOL                    isSharedCoherent;
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
@@ -160,8 +168,9 @@ NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
 
 @interface AcAdrenoMetalDepthStencilState : _MTLDepthStencilState
 
-@property (readonly, nonatomic) MTLCompareFunction depthCompareFunction;
-@property (readonly, nonatomic) BOOL               depthWriteEnabled;
+@property (readonly, nonatomic) MTLCompareFunction                  depthCompareFunction;
+@property (readonly, nonatomic) BOOL                                depthWriteEnabled;
+@property (readonly, nonatomic) const AcAdreno::AcDepthStencilDesc &depthStencilDesc;
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLDepthStencilDescriptor *)descriptor;
 
@@ -185,11 +194,15 @@ NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
 
 @interface AcAdrenoMetalRenderPipelineState : _MTLRenderPipelineState
 
-@property (readonly, nonatomic) std::shared_ptr<AcAdreno::AcCompiledShader> vertexShader;
-@property (readonly, nonatomic) std::shared_ptr<AcAdreno::AcCompiledShader> fragmentShader;
-@property (readonly, nonatomic) BOOL                                        blendEnable;
-@property (readonly, nonatomic) uint8_t                                     writeMask;
-@property (readonly, nonatomic) MTLPixelFormat                              color0PixelFormat;
+@property (readonly, nonatomic) std::shared_ptr<AcAdreno::AcCompiledShader>      vertexShader;
+@property (readonly, nonatomic) std::shared_ptr<AcAdreno::AcCompiledShader>      fragmentShader;
+@property (readonly, nonatomic) BOOL                                             blendEnable;
+@property (readonly, nonatomic) uint8_t                                          writeMask;
+@property (readonly, nonatomic) MTLPixelFormat                                   color0PixelFormat;
+@property (readonly, nonatomic) const std::vector<AcAdreno::AcVertexAttrDesc>   &vertexAttrs;
+@property (readonly, nonatomic) const std::vector<AcAdreno::AcVertexLayoutDesc> &vertexLayouts;
+
+- (const AcAdreno::AcBlendAttachmentDesc &)blendAttachmentAtIndex:(uint32_t)index;
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
                     descriptor:(MTLRenderPipelineDescriptor *)descriptor
