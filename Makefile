@@ -110,6 +110,9 @@ bundle: build-arm64 build-arm64e
 		"$(BUILD_ARM64E)/metal_api_smoke" \
 		-output "$(DIST_DIR)/metal_api_smoke"
 	cp "$(BUILD_ARM64)/adreno_hw_smoke" "$(DIST_DIR)/adreno_hw_smoke"
+	strip -x "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
+	strip -x "$(DIST_DIR)/metal_api_smoke"
+	strip -x "$(DIST_DIR)/adreno_hw_smoke"
 	codesign --force --sign - "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
 	codesign --force --sign - "$(DIST_DIR)/metal_api_smoke"
 	codesign --force --sign - "$(DIST_DIR)/adreno_hw_smoke"

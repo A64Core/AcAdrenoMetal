@@ -137,6 +137,8 @@ if(APPLE)
     target_link_options(AcAdrenoMetal PRIVATE
       -Wl,-dead_strip
       -Wl,-dead_strip_dylibs
+      -Wl,-exported_symbol,_OBJC_CLASS_$_AcAdrenoMetal*
+      -Wl,-exported_symbol,_OBJC_METACLASS_$_AcAdrenoMetal*
       -Wl,-U,_OBJC_CLASS_$__MTLDevice
       -Wl,-U,_OBJC_METACLASS_$__MTLDevice
       -Wl,-U,_OBJC_CLASS_$__MTLCommandQueue
