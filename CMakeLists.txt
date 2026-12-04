@@ -52,6 +52,14 @@ target_link_libraries(ac_adreno_compiler PUBLIC
   freedreno_ir3
   ${AC_LLVM_LIBS}
 )
+if(APPLE)
+  if(TARGET zstd::libzstd_shared AND EXISTS "/opt/homebrew/opt/zstd/lib/libzstd.a")
+    set_target_properties(zstd::libzstd_shared PROPERTIES
+      IMPORTED_LOCATION "/opt/homebrew/opt/zstd/lib/libzstd.a"
+    )
+  endif()
+  target_link_options(ac_adreno_compiler PUBLIC -Wl,-dead_strip -Wl,-dead_strip_dylibs)
+endif()
 
 add_library(ac_adreno_hw STATIC
   src/kmd/AcAdrenoKmd.cpp

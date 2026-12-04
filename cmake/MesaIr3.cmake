@@ -531,6 +531,10 @@ set(MESA_UTIL_SRCS
   "${SHADER_STATS_H}"
 )
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64|ARM64" OR CMAKE_OSX_ARCHITECTURES MATCHES "arm64")
+  list(APPEND MESA_UTIL_SRCS "${MESA_DIR}/src/util/format/u_format_unpack_neon.c")
+endif()
+
 add_library(mesa_util STATIC ${MESA_UTIL_SRCS})
 mesa_configure_target(mesa_util)
 if(UNIX AND NOT APPLE)
