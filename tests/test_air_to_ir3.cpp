@@ -1,0 +1,245 @@
+/*
+ * Copyright (c) 2026, A64Core Contributors. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#if defined(__linux__)
+#include <execinfo.h>
+#include <unistd.h>
+#endif
+
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include "compiler/ir3/AcIr3Compiler.h"
+#include "compiler/mtlb/AcMetallib.h"
+
+namespace {
+
+bool
+AssembleIr (const char *IrText, std::vector<uint8_t> &OutBc)
+{
+  llvm::LLVMContext  Ctx;
+  llvm::SMDiagnostic Err;
+  auto               Mod = llvm::parseAssemblyString (IrText, Err, Ctx);
+  if (!Mod) {
+    Err.print ("test_air_to_ir3", llvm::errs ());
+    return false;
+  }
+  llvm::SmallVector<char, 4096> Buf;
+  llvm::raw_svector_ostream     Os (Buf);
+  llvm::WriteBitcodeToFile (*Mod, Os);
+  OutBc.assign (reinterpret_cast<const uint8_t *> (Buf.data ()),
+                reinterpret_cast<const uint8_t *> (Buf.data () + Buf.size ()));
+  return true;
+}
+
+bool
+RunSyntheticTests (AcAdreno::AcIr3Compiler &Compiler)
+{
+  // 1. Compute kernel: out[gid] = in[gid] * 2.0f + c (with loop accumulation to test CFG structurization!)
+  static const char kComputeIr[] = R"IR(
+define void @vec_scale_add(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, ptr addrspace(2) %params, i32 %gid) {
+entry:
+  %idx64 = zext i32 %gid to i64
+  %inPtr = getelementptr inbounds float, ptr addrspace(1) %inBuf, i64 %idx64
+  %v0 = load float, ptr addrspace(1) %inPtr, align 4
+  %bias = load float, ptr addrspace(2) %params, align 4
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %i_next, %loop ]
+  %acc = phi float [ %v0, %entry ], [ %acc_next, %loop ]
+  %mul = fmul float %acc, 2.0
+  %acc_next = fadd float %mul, %bias
+  %i_next = add i32 %i, 1
+  %done = icmp eq i32 %i_next, 4
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %outPtr = getelementptr inbounds float, ptr addrspace(1) %outBuf, i64 %idx64
+  store float %acc_next, ptr addrspace(1) %outPtr, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @vec_scale_add, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2}
+!6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+)IR";
+
+  // 2. Vertex shader: reads position + uv from constant buffer using vertex_id
+  static const char kVertexIr[] = R"IR(
+define <{ <4 x float>, <2 x float> }> @quad_vs(ptr addrspace(2) %verts, i32 %vid) {
+entry:
+  %idx64 = zext i32 %vid to i64
+  %p = getelementptr inbounds <4 x float>, ptr addrspace(2) %verts, i64 %idx64
+  %v = load <4 x float>, ptr addrspace(2) %p, align 16
+  %x = extractelement <4 x float> %v, i32 0
+  %y = extractelement <4 x float> %v, i32 1
+  %u = extractelement <4 x float> %v, i32 2
+  %w = extractelement <4 x float> %v, i32 3
+  %pos0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  %pos1 = insertelement <4 x float> %pos0, float %y, i32 1
+  %uv0 = insertelement <2 x float> undef, float %u, i32 0
+  %uv1 = insertelement <2 x float> %uv0, float %w, i32 1
+  %r0 = insertvalue <{ <4 x float>, <2 x float> }> undef, <4 x float> %pos1, 0
+  %r1 = insertvalue <{ <4 x float>, <2 x float> }> %r0, <2 x float> %uv1, 1
+  ret <{ <4 x float>, <2 x float> }> %r1
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @quad_vs, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!3 = !{!"air.vertex_output", !"user(texcoord)", !"air.arg_type_name", !"float2"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2}
+!6 = !{i32 1, !"air.vertex_id", !"air.arg_type_name", !"uint"}
+)IR";
+
+  // 3. Fragment shader: samples texture2d using embedded constexpr sampler + math intrinsics
+  static const char kFragmentIr[] = R"IR(
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+declare <4 x half> @air.convert.f.v4f16.f.v4f32(<4 x float>)
+
+define <4 x half> @quad_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %tex) {
+entry:
+  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv, i1 false, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %c = extractvalue { <4 x float>, i8 } %s, 0
+  %h = call <4 x half> @air.convert.f.v4f16.f.v4f32(<4 x float> %c)
+  ret <4 x half> %h
+}
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @quad_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4"}
+!3 = !{!4, !5, !7}
+!4 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_unused"}
+!5 = !{i32 1, !"air.fragment_input", !"user(texcoord)", !"air.center", !"air.perspective"}
+!7 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+)IR";
+
+  struct Case {
+    const char *Name;
+    const char *Ir;
+  };
+  const Case Cases[] = {
+    {"vec_scale_add", kComputeIr},
+    {"quad_vs", kVertexIr},
+    {"quad_fs", kFragmentIr},
+  };
+
+  for (const auto &C : Cases) {
+    std::vector<uint8_t> Bc;
+    if (!AssembleIr (C.Ir, Bc)) {
+      return false;
+    }
+    AcAdreno::AcCompileOptions Opts;
+    Opts.CaptureDisassembly = true;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (Bc.data (), Bc.size (), C.Name, nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic '%s': %s\n", C.Name, Err.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic %-14s -> %3zu dwords, fullreg=%u, halfreg=%u, constlen=%u\n", C.Name,
+            Out.IsaDwords.size (), Out.FullRegCount, Out.HalfRegCount, Out.ConstLenVec4);
+  }
+  return true;
+}
+
+bool
+RunMetallibRegression (AcAdreno::AcIr3Compiler &Compiler, const std::string &Path)
+{
+  AcAdreno::AcMetallibArchive Archive;
+  std::string                 Err;
+  if (!Archive.LoadFile (Path, &Err)) {
+    fprintf (stderr, "FAIL: LoadFile(%s): %s\n", Path.c_str (), Err.c_str ());
+    return false;
+  }
+
+  size_t Passed = 0;
+  size_t Failed = 0;
+  for (const auto &Fn : Archive.GetFunctions ()) {
+    if ((Fn.Type != AcAdreno::AcMetallibFunctionType::Vertex) &&
+        (Fn.Type != AcAdreno::AcMetallibFunctionType::Fragment) &&
+        (Fn.Type != AcAdreno::AcMetallibFunctionType::Kernel)) {
+      continue;
+    }
+
+    const uint8_t *BcData = nullptr;
+    size_t         BcSize = 0;
+    if (!Archive.GetBitcode (Fn, &BcData, &BcSize)) {
+      fprintf (stderr, "FAIL: GetBitcode(%s)\n", Fn.Name.c_str ());
+      ++Failed;
+      continue;
+    }
+
+    AcAdreno::AcCompileOptions Opts;
+    AcAdreno::AcCompiledShader Out;
+    if (!Compiler.CompileAirBitcode (BcData, BcSize, Fn.Name, nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: %s :: %s -> %s\n", Path.c_str (), Fn.Name.c_str (), Err.c_str ());
+      ++Failed;
+      continue;
+    }
+    ++Passed;
+  }
+
+  printf ("METALLIB %s: %zu passed, %zu failed\n", Path.c_str (), Passed, Failed);
+  return (Failed == 0u) && (Passed > 0u);
+}
+
+} // namespace
+
+int
+main (int argc, char **argv)
+{
+#if defined(__linux__)
+  auto CrashHandler = [] (int Sig) {
+    void *Frames[48];
+    int   N = backtrace (Frames, 48);
+    fprintf (stderr, "\nCRASH signal=%d:\n", Sig);
+    backtrace_symbols_fd (Frames, N, STDERR_FILENO);
+    _exit (128 + Sig);
+  };
+  signal (SIGSEGV, CrashHandler);
+  signal (SIGABRT, CrashHandler);
+#endif
+  AcAdreno::AcIr3Compiler Compiler (0x06090000ULL);
+  if (!Compiler.IsValid ()) {
+    fprintf (stderr, "FAIL: AcIr3Compiler initialization failed\n");
+    return 1;
+  }
+  printf ("AcIr3Compiler ready: %s (chip_id=0x%08llx)\n", Compiler.GetGpuName ().c_str (),
+          static_cast<unsigned long long> (Compiler.GetChipId ()));
+
+  if (!RunSyntheticTests (Compiler)) {
+    return 1;
+  }
+
+  bool AllOk = true;
+  for (int i = 1; i < argc; ++i) {
+    if (!RunMetallibRegression (Compiler, argv[i])) {
+      AllOk = false;
+    }
+  }
+  return AllOk ? 0 : 1;
+}
