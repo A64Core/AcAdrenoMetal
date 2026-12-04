@@ -49,7 +49,7 @@ AssembleIr (const char *IrText, std::vector<uint8_t> &OutBc)
 
 bool
 RunComputeSmoke (AcAdreno::AcAdrenoKmd &Kmd, AcAdreno::AcIr3Compiler &Compiler, AcAdreno::AcLinearPool &Pool,
-                 uint64_t ScratchIova)
+                 uint32_t PoolHandle, const AcAdreno::AcPoolSlice &Scratch)
 {
   static const char kComputeIr[] = R"IR(
 define void @smoke_cs(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, i32 %gid) {
@@ -96,11 +96,13 @@ define void @smoke_cs(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, i32 %gi
     OutPtr[i] = -1.0f;
   }
 
+  std::memset (Scratch.CpuPtr, 0, Scratch.Size);
+
   AcAdreno::AcPm4Stream           Pm4;
   AcAdreno::AcComputeDispatchDesc Desc;
   Desc.GridGroups[0] = kCount / 64u;
   Desc.Buffers       = {{0u, InBuf.GpuIova}, {1u, OutBuf.GpuIova}};
-  Desc.ScratchTsIova = ScratchIova;
+  Desc.ScratchTsIova = Scratch.GpuIova;
   if (!AcAdreno::EmitComputeDispatch (Pm4, Pool, Cs, Desc, &Err)) {
     fprintf (stderr, "[1/4 Compute] FAIL EmitComputeDispatch: %s\n", Err.c_str ());
     return false;
@@ -108,16 +110,32 @@ define void @smoke_cs(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, i32 %gi
 
   AcAdreno::AcPoolSlice Ib;
   uint64_t              Fence = 0;
-  if (!Pm4.UploadToPool (Pool, &Ib) || !Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
+  if (!Pm4.UploadToPool (Pool, &Ib)) {
+    fprintf (stderr, "[1/4 Compute] FAIL UploadToPool\n");
+    return false;
+  }
+
+  Kmd.FlushCache (InBuf.Handle, 0u, InBuf.Size, false);
+  Kmd.FlushCache (OutBuf.Handle, 0u, OutBuf.Size, false);
+  Kmd.FlushCache (PoolHandle, 0u, Pool.GetUsedBytes (), false);
+
+  if (!Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
     fprintf (stderr, "[1/4 Compute] FAIL SubmitIB\n");
     return false;
   }
+
+  Kmd.FlushCache (OutBuf.Handle, 0u, OutBuf.Size, true);
+  Kmd.FlushCache (PoolHandle, Scratch.Offset, Scratch.Size, true);
+  uint32_t ScratchTs = *reinterpret_cast<const volatile uint32_t *> (Scratch.CpuPtr);
 
   if (!Kmd.IsOfflineMock ()) {
     for (uint32_t i = 0; i < kCount; ++i) {
       float Expected = InPtr[i] * 2.0f + 5.0f;
       if (std::fabs (OutPtr[i] - Expected) > 1e-3f) {
-        fprintf (stderr, "[1/4 Compute] FAIL mismatch at [%u]: got=%f expected=%f\n", i, OutPtr[i], Expected);
+        fprintf (stderr, "[1/4 Compute] FAIL mismatch at [%u]: got=%f expected=%f (fence=%llu scratchTs=0x%x)\n", i,
+                 OutPtr[i], Expected, static_cast<unsigned long long> (Fence), ScratchTs);
+        Kmd.FreeBuffer (InBuf);
+        Kmd.FreeBuffer (OutBuf);
         return false;
       }
     }
@@ -132,7 +150,7 @@ define void @smoke_cs(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, i32 %gi
 
 bool
 Run3DSmokeAndStress (AcAdreno::AcAdrenoKmd &Kmd, AcAdreno::AcIr3Compiler &Compiler, AcAdreno::AcLinearPool &Pool,
-                     uint64_t ScratchIova)
+                     uint32_t PoolHandle, const AcAdreno::AcPoolSlice &Scratch)
 {
   static const char kVsIr[] = R"IR(
 define <{ <4 x float>, <2 x float> }> @quad_vs(ptr addrspace(2) %verts, i32 %vid) {
@@ -226,9 +244,15 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
   for (uint32_t i = 0; i < kW * kH; ++i) {
     TexPx[i] = 0xFF00FF00u;
   }
+  Kmd.FlushCache (VbBuf.Handle, 0u, VbBuf.Size, false);
+  Kmd.FlushCache (TexBuf.Handle, 0u, TexBuf.Size, false);
+  Kmd.FlushCache (RtBuf.Handle, 0u, RtBuf.Size, false);
+
+  bool AllOk = true;
 
   // ---- Test 2: SYSMEM 3D Solid Red Quad (BGRA8: B=0, G=0, R=255, A=255 -> 0xFFFF0000) ----
   {
+    std::memset (Scratch.CpuPtr, 0, Scratch.Size);
     AcAdreno::AcPm4Stream      Pm4;
     AcAdreno::AcRenderPassDesc Rp;
     Rp.ColorGpuIova  = RtBuf.GpuIova;
@@ -238,7 +262,7 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
     Rp.ColorFormat   = AcAdreno::AcPixelFormat::BGRA8Unorm;
     Rp.ClearColor    = true;
     Rp.ClearRgba[2]  = 1.0f; // Clear to blue before drawing red quad
-    Rp.ScratchTsIova = ScratchIova;
+    Rp.ScratchTsIova = Scratch.GpuIova;
 
     AcAdreno::AcDrawDesc Draw;
     Draw.VertexShader   = &Vs;
@@ -249,23 +273,34 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
 
     AcAdreno::AcPoolSlice Ib;
     uint64_t              Fence = 0;
-    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib) ||
-        !Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
-      fprintf (stderr, "[2/4 3D Solid] FAIL: %s\n", Err.c_str ());
-      return false;
+    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib)) {
+      fprintf (stderr, "[2/4 3D Solid] FAIL build: %s\n", Err.c_str ());
+      AllOk = false;
+    } else {
+      Kmd.FlushCache (PoolHandle, 0u, Pool.GetUsedBytes (), false);
+      if (!Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
+        fprintf (stderr, "[2/4 3D Solid] FAIL SubmitIB\n");
+        AllOk = false;
+      } else {
+        Kmd.FlushCache (RtBuf.Handle, 0u, RtBuf.Size, true);
+        Kmd.FlushCache (PoolHandle, Scratch.Offset, Scratch.Size, true);
+        uint32_t ScratchTs = *reinterpret_cast<const volatile uint32_t *> (Scratch.CpuPtr);
+        auto    *RtPx      = reinterpret_cast<const uint32_t *> (RtBuf.CpuPtr);
+        uint32_t Center    = RtPx[(kH / 2u) * kW + (kW / 2u)];
+        if (!Kmd.IsOfflineMock () && (Center != 0xFFFF0000u)) {
+          fprintf (stderr, "[2/4 3D Solid] FAIL center pixel=0x%08x expected=0xFFFF0000 (scratchTs=0x%x)\n", Center,
+                   ScratchTs);
+          AllOk = false;
+        } else {
+          printf ("[2/4 3D Solid] PASS (fence=%llu, center=0x%08x)\n", static_cast<unsigned long long> (Fence), Center);
+        }
+      }
     }
-
-    auto    *RtPx   = reinterpret_cast<const uint32_t *> (RtBuf.CpuPtr);
-    uint32_t Center = RtPx[(kH / 2u) * kW + (kW / 2u)];
-    if (!Kmd.IsOfflineMock () && (Center != 0xFFFF0000u)) {
-      fprintf (stderr, "[2/4 3D Solid] FAIL center pixel=0x%08x expected=0xFFFF0000\n", Center);
-      return false;
-    }
-    printf ("[2/4 3D Solid] PASS (fence=%llu, center=0x%08x)\n", static_cast<unsigned long long> (Fence), Center);
   }
 
   // ---- Test 3: SYSMEM 3D Textured Quad with embedded constexpr sampler (expect 0xFF00FF00) ----
   {
+    std::memset (Scratch.CpuPtr, 0, Scratch.Size);
     AcAdreno::AcPm4Stream      Pm4;
     AcAdreno::AcRenderPassDesc Rp;
     Rp.ColorGpuIova  = RtBuf.GpuIova;
@@ -274,7 +309,7 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
     Rp.BytesPerRow   = kPitch;
     Rp.ColorFormat   = AcAdreno::AcPixelFormat::BGRA8Unorm;
     Rp.ClearColor    = true;
-    Rp.ScratchTsIova = ScratchIova;
+    Rp.ScratchTsIova = Scratch.GpuIova;
 
     AcAdreno::AcDrawDesc Draw;
     Draw.VertexShader   = &Vs;
@@ -286,23 +321,35 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
 
     AcAdreno::AcPoolSlice Ib;
     uint64_t              Fence = 0;
-    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib) ||
-        !Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
-      fprintf (stderr, "[3/4 3D Textured] FAIL: %s\n", Err.c_str ());
-      return false;
+    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib)) {
+      fprintf (stderr, "[3/4 3D Textured] FAIL build: %s\n", Err.c_str ());
+      AllOk = false;
+    } else {
+      Kmd.FlushCache (PoolHandle, 0u, Pool.GetUsedBytes (), false);
+      if (!Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &Fence)) {
+        fprintf (stderr, "[3/4 3D Textured] FAIL SubmitIB\n");
+        AllOk = false;
+      } else {
+        Kmd.FlushCache (RtBuf.Handle, 0u, RtBuf.Size, true);
+        Kmd.FlushCache (PoolHandle, Scratch.Offset, Scratch.Size, true);
+        uint32_t ScratchTs = *reinterpret_cast<const volatile uint32_t *> (Scratch.CpuPtr);
+        auto    *RtPx      = reinterpret_cast<const uint32_t *> (RtBuf.CpuPtr);
+        uint32_t Center    = RtPx[(kH / 2u) * kW + (kW / 2u)];
+        if (!Kmd.IsOfflineMock () && (Center != 0xFF00FF00u)) {
+          fprintf (stderr, "[3/4 3D Textured] FAIL center pixel=0x%08x expected=0xFF00FF00 (scratchTs=0x%x)\n", Center,
+                   ScratchTs);
+          AllOk = false;
+        } else {
+          printf ("[3/4 3D Textured] PASS (fence=%llu, center=0x%08x)\n", static_cast<unsigned long long> (Fence),
+                  Center);
+        }
+      }
     }
-
-    auto    *RtPx   = reinterpret_cast<const uint32_t *> (RtBuf.CpuPtr);
-    uint32_t Center = RtPx[(kH / 2u) * kW + (kW / 2u)];
-    if (!Kmd.IsOfflineMock () && (Center != 0xFF00FF00u)) {
-      fprintf (stderr, "[3/4 3D Textured] FAIL center pixel=0x%08x expected=0xFF00FF00\n", Center);
-      return false;
-    }
-    printf ("[3/4 3D Textured] PASS (fence=%llu, center=0x%08x)\n", static_cast<unsigned long long> (Fence), Center);
   }
 
   // ---- Test 4: 100-iteration stability stress loop ----
   uint64_t LastFence = 0;
+  bool     StressOk  = true;
   for (uint32_t Iter = 0; Iter < 100u; ++Iter) {
     Pool.Rewind ();
     AcAdreno::AcPoolSlice ScratchSlice;
@@ -327,18 +374,28 @@ define <4 x float> @tex_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
     Rp.Draws.push_back (Draw);
 
     AcAdreno::AcPoolSlice Ib;
-    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib) ||
-        !Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &LastFence)) {
-      fprintf (stderr, "[4/4 Stress] FAIL at iter %u: %s\n", Iter, Err.c_str ());
-      return false;
+    if (!AcAdreno::EmitSysmemRenderPass (Pm4, Pool, Rp, &Err) || !Pm4.UploadToPool (Pool, &Ib)) {
+      fprintf (stderr, "[4/4 Stress] FAIL build at iter %u: %s\n", Iter, Err.c_str ());
+      StressOk = false;
+      break;
+    }
+    Kmd.FlushCache (PoolHandle, 0u, Pool.GetUsedBytes (), false);
+    if (!Kmd.SubmitIB (Ib.GpuIova, Pm4.Count (), true, &LastFence)) {
+      fprintf (stderr, "[4/4 Stress] FAIL SubmitIB at iter %u\n", Iter);
+      StressOk = false;
+      break;
     }
   }
-  printf ("[4/4 Stress] PASS (100/100 frames, final fence=%llu)\n", static_cast<unsigned long long> (LastFence));
+  if (StressOk) {
+    printf ("[4/4 Stress] PASS (100/100 frames, final fence=%llu)\n", static_cast<unsigned long long> (LastFence));
+  } else {
+    AllOk = false;
+  }
 
   Kmd.FreeBuffer (RtBuf);
   Kmd.FreeBuffer (TexBuf);
   Kmd.FreeBuffer (VbBuf);
-  return true;
+  return AllOk;
 }
 
 } // namespace
@@ -392,8 +449,9 @@ main (int argc, char **argv)
   AcAdreno::AcPoolSlice  Scratch;
   Pool.Alloc (256u, 64u, &Scratch);
 
-  bool Ok = RunComputeSmoke (Kmd, Compiler, Pool, Scratch.GpuIova) &&
-            Run3DSmokeAndStress (Kmd, Compiler, Pool, Scratch.GpuIova);
+  bool OkCompute = RunComputeSmoke (Kmd, Compiler, Pool, PoolBuf.Handle, Scratch);
+  bool Ok3D      = Run3DSmokeAndStress (Kmd, Compiler, Pool, PoolBuf.Handle, Scratch);
+  bool Ok        = OkCompute && Ok3D;
 
   Kmd.FreeBuffer (PoolBuf);
   Kmd.Close ();
