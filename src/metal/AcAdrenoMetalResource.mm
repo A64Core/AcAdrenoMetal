@@ -805,7 +805,7 @@
                                                   swizzle:swizzle];
 }
 
-- (id<MTLSharedTextureHandle>)newSharedTextureHandle
+- (MTLSharedTextureHandle *)newSharedTextureHandle
 {
   return nil;
 }

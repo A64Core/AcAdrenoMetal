@@ -123,6 +123,8 @@ if(APPLE)
     target_compile_options(AcAdrenoMetal PRIVATE
       -fobjc-arc
       -Wno-deprecated-declarations
+      -Wno-protocol
+      -Wno-objc-protocol-property-synthesis
     )
     target_link_libraries(AcAdrenoMetal PRIVATE
       ac_adreno_hw
@@ -186,6 +188,8 @@ if(APPLE)
     target_compile_options(metal_api_smoke PRIVATE
       -fobjc-arc
       -Wno-deprecated-declarations
+      -Wno-protocol
+      -Wno-objc-protocol-property-synthesis
     )
     target_link_libraries(metal_api_smoke PRIVATE
       "-framework Foundation"
