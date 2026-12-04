@@ -1,0 +1,1290 @@
+/*
+ * Copyright (c) 2026, A64Core Contributors. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#import "metal/AcAdrenoMetalInternal.h"
+
+#include <algorithm>
+#include <array>
+
+namespace {
+
+constexpr size_t kMaxBindSlots = 31u;
+
+struct BoundBufferSlot {
+  bool     Valid    = false;
+  uint64_t BaseIova = 0ULL;
+  uint64_t GpuIova  = 0ULL;
+};
+
+struct BoundTextureSlot {
+  bool                    Valid       = false;
+  uint64_t                GpuIova     = 0ULL;
+  uint32_t                Width       = 1u;
+  uint32_t                Height      = 1u;
+  uint32_t                BytesPerRow = 0u;
+  AcAdreno::AcPixelFormat Format      = AcAdreno::AcPixelFormat::BGRA8Unorm;
+};
+
+struct BoundSamplerSlot {
+  bool                       Valid = false;
+  AcAdreno::AcAirSamplerDesc Desc;
+};
+
+uint32_t
+MtlPrimToAc (MTLPrimitiveType Type)
+{
+  switch (Type) {
+    case MTLPrimitiveTypeTriangleStrip:
+      return 1u;
+    case MTLPrimitiveTypeLine:
+      return 2u;
+    case MTLPrimitiveTypeLineStrip:
+      return 3u;
+    case MTLPrimitiveTypePoint:
+      return 4u;
+    case MTLPrimitiveTypeTriangle:
+    default:
+      return 0u;
+  }
+}
+
+uint8_t
+MtlCullToAc (MTLCullMode Mode)
+{
+  switch (Mode) {
+    case MTLCullModeFront:
+      return 1u;
+    case MTLCullModeBack:
+      return 2u;
+    case MTLCullModeNone:
+    default:
+      return 0u;
+  }
+}
+
+} // namespace
+
+// ============================================================================
+// AcAdrenoMetalComputeCommandEncoder
+// ============================================================================
+
+@implementation AcAdrenoMetalComputeCommandEncoder {
+  AcAdrenoMetalCommandBuffer                 *_cmdBuf;
+  uint64_t                                    _uniqueID;
+  AcAdrenoMetalComputePipelineState          *_pipeline;
+  std::array<BoundBufferSlot, kMaxBindSlots>  _buffers;
+  std::array<BoundTextureSlot, kMaxBindSlots> _textures;
+  std::array<BoundSamplerSlot, kMaxBindSlots> _samplers;
+}
+
++ (void)load
+{
+  AcAttachRuntimeProtocol (self, "MTLComputeCommandEncoderSPI");
+}
+
+- (instancetype)initWithCommandBuffer:(AcAdrenoMetalCommandBuffer *)commandBuffer
+{
+  self = [super initWithCommandBuffer:commandBuffer];
+  if (self == nil) {
+    return nil;
+  }
+  _cmdBuf   = commandBuffer;
+  _uniqueID = [commandBuffer.adrenoDevice nextEncoderUniqueID];
+  return self;
+}
+
+- (NSUInteger)getType
+{
+  return 1u; // Compute encoder
+}
+
+- (uint64_t)getDriverUniqueID
+{
+  return _uniqueID;
+}
+
+- (MTLDispatchType)dispatchType
+{
+  return MTLDispatchTypeSerial;
+}
+
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state
+{
+  _pipeline = static_cast<AcAdrenoMetalComputePipelineState *> (state);
+  [_cmdBuf retainResource:_pipeline];
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (buffer == nil) {
+    _buffers[index] = {};
+    return;
+  }
+  AcAdrenoMetalBuffer *Buf = static_cast<AcAdrenoMetalBuffer *> (buffer);
+  [_cmdBuf retainResource:Buf];
+  if (Buf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Buf.kmdHandle size:Buf.gpuBuffer.Size modified:YES];
+  }
+  _buffers[index] = {true, Buf.gpuIova, Buf.gpuIova + static_cast<uint64_t> (offset)};
+}
+
+- (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if ((index < kMaxBindSlots) && _buffers[index].Valid) {
+    _buffers[index].GpuIova = _buffers[index].BaseIova + static_cast<uint64_t> (offset);
+  }
+}
+
+- (void)setBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+  if ((index >= kMaxBindSlots) || (bytes == nullptr) || (length == 0u)) {
+    return;
+  }
+  uint64_t Iova = 0ULL;
+  if ([_cmdBuf uploadTransientBytes:bytes length:length outGpuIova:&Iova]) {
+    _buffers[index] = {true, Iova, Iova};
+  }
+}
+
+- (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (texture == nil) {
+    _textures[index] = {};
+    return;
+  }
+  AcAdrenoMetalTexture *Tex = static_cast<AcAdrenoMetalTexture *> (texture);
+  [_cmdBuf retainResource:Tex];
+  if (Tex.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
+  }
+  _textures[index] = {true,
+                      Tex.gpuIova,
+                      static_cast<uint32_t> (Tex.width),
+                      static_cast<uint32_t> (Tex.height),
+                      Tex.bytesPerRow,
+                      Tex.adrenoFormat};
+}
+
+- (void)setTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setTexture:textures[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (sampler == nil) {
+    _samplers[index] = {};
+    return;
+  }
+  AcAdrenoMetalSamplerState *Samp = static_cast<AcAdrenoMetalSamplerState *> (sampler);
+  [_cmdBuf retainResource:Samp];
+  AcAdreno::AcAirSamplerDesc Desc = Samp.samplerDesc;
+  Desc.Slot                       = static_cast<uint32_t> (index);
+  _samplers[index]                = {true, Desc};
+}
+
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setSamplerState:samplers[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setSamplerState:(id<MTLSamplerState>)sampler
+            lodMinClamp:(float)lodMinClamp
+            lodMaxClamp:(float)lodMaxClamp
+                atIndex:(NSUInteger)index
+{
+  (void)lodMinClamp;
+  (void)lodMaxClamp;
+  [self setSamplerState:sampler atIndex:index];
+}
+
+- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers
+            lodMinClamps:(const float *)lodMinClamps
+            lodMaxClamps:(const float *)lodMaxClamps
+               withRange:(NSRange)range
+{
+  (void)lodMinClamps;
+  (void)lodMaxClamps;
+  [self setSamplerStates:samplers withRange:range];
+}
+
+- (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
+{
+  (void)length;
+  (void)index;
+}
+
+- (void)setStageInRegion:(MTLRegion)region
+{
+  (void)region;
+}
+
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+  if ((_pipeline == nil) || !_pipeline.compiledShader) {
+    return;
+  }
+  AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
+  if (PoolEntry == nullptr) {
+    return;
+  }
+
+  AcAdreno::AcComputeDispatchDesc Desc;
+  Desc.GridGroups[0] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.width, 1u));
+  Desc.GridGroups[1] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.height, 1u));
+  Desc.GridGroups[2] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.depth, 1u));
+  Desc.LocalSize[0]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.width, 1u));
+  Desc.LocalSize[1]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.height, 1u));
+  Desc.LocalSize[2]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u));
+  Desc.ScratchTsIova = PoolEntry->ScratchTs.GpuIova;
+
+  for (uint32_t i = 0; i < kMaxBindSlots; ++i) {
+    if (_buffers[i].Valid) {
+      Desc.Buffers.push_back ({i, _buffers[i].GpuIova});
+    }
+    if (_textures[i].Valid) {
+      Desc.Textures.push_back ({i, _textures[i].GpuIova, _textures[i].Width, _textures[i].Height,
+                                _textures[i].BytesPerRow, _textures[i].Format});
+    }
+    if (_samplers[i].Valid) {
+      Desc.Samplers.push_back (_samplers[i].Desc);
+    }
+  }
+
+  AcAdreno::AcPm4Stream Pm4;
+  std::string           Err;
+  if (!AcAdreno::EmitComputeDispatch (Pm4, PoolEntry->Pool, *_pipeline.compiledShader, Desc, &Err)) {
+    NSLog (@"AcAdrenoMetalComputeCommandEncoder: EmitComputeDispatch failed: %s", Err.c_str ());
+    return;
+  }
+
+  AcAdreno::AcPoolSlice Ib;
+  if (!Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
+    NSLog (@"AcAdrenoMetalComputeCommandEncoder: UploadToPool OOM");
+    return;
+  }
+
+  AcAdreno::AcCommandOp Op;
+  Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
+  Op.IbIova   = Ib.GpuIova;
+  Op.IbDwords = Pm4.Count ();
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+  NSUInteger Lx     = std::max<NSUInteger> (threadsPerThreadgroup.width, 1u);
+  NSUInteger Ly     = std::max<NSUInteger> (threadsPerThreadgroup.height, 1u);
+  NSUInteger Lz     = std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u);
+  MTLSize    Groups = MTLSizeMake ((threadsPerGrid.width + Lx - 1u) / Lx, (threadsPerGrid.height + Ly - 1u) / Ly,
+                                   (threadsPerGrid.depth + Lz - 1u) / Lz);
+  [self dispatchThreadgroups:Groups threadsPerThreadgroup:MTLSizeMake (Lx, Ly, Lz)];
+}
+
+- (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
+                          indirectBufferOffset:(NSUInteger)indirectBufferOffset
+                         threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+  (void)indirectBuffer;
+  (void)indirectBufferOffset;
+  (void)threadsPerThreadgroup;
+}
+
+- (void)updateFence:(id<MTLFence>)fence
+{
+  (void)fence;
+}
+
+- (void)waitForFence:(id<MTLFence>)fence
+{
+  (void)fence;
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+  (void)usage;
+  [_cmdBuf retainResource:resource];
+}
+
+- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+  (void)usage;
+  for (NSUInteger i = 0; i < count; ++i) {
+    [_cmdBuf retainResource:resources[i]];
+  }
+}
+
+- (void)useHeap:(id<MTLHeap>)heap
+{
+  (void)heap;
+}
+
+- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count
+{
+  (void)heaps;
+  (void)count;
+}
+
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+{
+  (void)scope;
+}
+
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count
+{
+  (void)resources;
+  (void)count;
+}
+
+- (void)endEncoding
+{
+  [super endEncoding];
+}
+
+@end
+
+// ============================================================================
+// AcAdrenoMetalRenderCommandEncoder
+// ============================================================================
+
+@implementation AcAdrenoMetalRenderCommandEncoder {
+  AcAdrenoMetalCommandBuffer                 *_cmdBuf;
+  uint64_t                                    _uniqueID;
+  AcAdrenoMetalTexture                       *_color0Tex;
+  AcAdreno::AcRenderPassDesc                  _passDesc;
+  AcAdrenoMetalRenderPipelineState           *_pipeline;
+  AcAdrenoMetalDepthStencilState             *_depthStencil;
+  std::array<BoundBufferSlot, kMaxBindSlots>  _vsBuffers;
+  std::array<BoundBufferSlot, kMaxBindSlots>  _fsBuffers;
+  std::array<BoundTextureSlot, kMaxBindSlots> _fsTextures;
+  std::array<BoundSamplerSlot, kMaxBindSlots> _fsSamplers;
+  BOOL                                        _hasViewport;
+  MTLViewport                                 _viewport;
+  BOOL                                        _hasScissor;
+  MTLScissorRect                              _scissor;
+  MTLCullMode                                 _cullMode;
+  MTLWinding                                  _frontWinding;
+}
+
++ (void)load
+{
+  AcAttachRuntimeProtocol (self, "MTLRenderCommandEncoderSPI");
+}
+
+- (instancetype)initWithCommandBuffer:(AcAdrenoMetalCommandBuffer *)commandBuffer
+                           descriptor:(MTLRenderPassDescriptor *)descriptor
+{
+  self = [super initWithCommandBuffer:commandBuffer];
+  if (self == nil) {
+    return nil;
+  }
+
+  _cmdBuf       = commandBuffer;
+  _uniqueID     = [commandBuffer.adrenoDevice nextEncoderUniqueID];
+  _cullMode     = MTLCullModeNone;
+  _frontWinding = MTLWindingClockwise;
+
+  MTLRenderPassColorAttachmentDescriptor *Att0 = descriptor.colorAttachments[0];
+  if ((Att0 != nil) && (Att0.texture != nil)) {
+    _color0Tex = static_cast<AcAdrenoMetalTexture *> (Att0.texture);
+    [_cmdBuf retainResource:_color0Tex];
+    if (_color0Tex.isSharedCoherent) {
+      [_cmdBuf trackBufferHandle:_color0Tex.kmdHandle size:_color0Tex.backingSize modified:YES];
+    }
+
+    _passDesc.ColorGpuIova = _color0Tex.gpuIova;
+    _passDesc.Width        = static_cast<uint32_t> (_color0Tex.width);
+    _passDesc.Height       = static_cast<uint32_t> (_color0Tex.height);
+    _passDesc.BytesPerRow  = _color0Tex.bytesPerRow;
+    _passDesc.ColorFormat  = _color0Tex.adrenoFormat;
+    _passDesc.ClearColor   = (Att0.loadAction == MTLLoadActionClear);
+    _passDesc.ClearRgba[0] = static_cast<float> (Att0.clearColor.red);
+    _passDesc.ClearRgba[1] = static_cast<float> (Att0.clearColor.green);
+    _passDesc.ClearRgba[2] = static_cast<float> (Att0.clearColor.blue);
+    _passDesc.ClearRgba[3] = static_cast<float> (Att0.clearColor.alpha);
+  }
+  return self;
+}
+
+- (NSUInteger)getType
+{
+  return 0u; // Render encoder
+}
+
+- (uint64_t)getDriverUniqueID
+{
+  return _uniqueID;
+}
+
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipelineState
+{
+  _pipeline = static_cast<AcAdrenoMetalRenderPipelineState *> (pipelineState);
+  [_cmdBuf retainResource:_pipeline];
+}
+
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)depthStencilState
+{
+  _depthStencil = static_cast<AcAdrenoMetalDepthStencilState *> (depthStencilState);
+  [_cmdBuf retainResource:_depthStencil];
+}
+
+- (void)setViewport:(MTLViewport)viewport
+{
+  _viewport    = viewport;
+  _hasViewport = YES;
+}
+
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
+{
+  if ((viewports != nullptr) && (count > 0u)) {
+    [self setViewport:viewports[0]];
+  }
+}
+
+- (void)setScissorRect:(MTLScissorRect)rect
+{
+  _scissor    = rect;
+  _hasScissor = YES;
+}
+
+- (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
+{
+  if ((scissorRects != nullptr) && (count > 0u)) {
+    [self setScissorRect:scissorRects[0]];
+  }
+}
+
+- (void)setCullMode:(MTLCullMode)cullMode
+{
+  _cullMode = cullMode;
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)frontFacingWinding
+{
+  _frontWinding = frontFacingWinding;
+}
+
+- (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
+{
+  (void)fillMode;
+}
+
+- (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
+{
+  (void)depthBias;
+  (void)slopeScale;
+  (void)clamp;
+}
+
+- (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
+{
+  (void)depthClipMode;
+}
+
+- (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha
+{
+  (void)red;
+  (void)green;
+  (void)blue;
+  (void)alpha;
+}
+
+- (void)setStencilReferenceValue:(uint32_t)referenceValue
+{
+  (void)referenceValue;
+}
+
+- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue backReferenceValue:(uint32_t)backReferenceValue
+{
+  (void)frontReferenceValue;
+  (void)backReferenceValue;
+}
+
+- (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
+{
+  (void)mode;
+  (void)offset;
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (buffer == nil) {
+    _vsBuffers[index] = {};
+    return;
+  }
+  AcAdrenoMetalBuffer *Buf = static_cast<AcAdrenoMetalBuffer *> (buffer);
+  [_cmdBuf retainResource:Buf];
+  if (Buf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Buf.kmdHandle size:Buf.gpuBuffer.Size modified:NO];
+  }
+  _vsBuffers[index] = {true, Buf.gpuIova, Buf.gpuIova + static_cast<uint64_t> (offset)};
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if ((index < kMaxBindSlots) && _vsBuffers[index].Valid) {
+    _vsBuffers[index].GpuIova = _vsBuffers[index].BaseIova + static_cast<uint64_t> (offset);
+  }
+}
+
+- (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+  if ((index >= kMaxBindSlots) || (bytes == nullptr) || (length == 0u)) {
+    return;
+  }
+  uint64_t Iova = 0ULL;
+  if ([_cmdBuf uploadTransientBytes:bytes length:length outGpuIova:&Iova]) {
+    _vsBuffers[index] = {true, Iova, Iova};
+  }
+}
+
+- (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+  (void)texture;
+  (void)index;
+}
+
+- (void)setVertexTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+  (void)textures;
+  (void)range;
+}
+
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
+{
+  (void)sampler;
+  (void)index;
+}
+
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+  (void)samplers;
+  (void)range;
+}
+
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler
+                  lodMinClamp:(float)lodMinClamp
+                  lodMaxClamp:(float)lodMaxClamp
+                      atIndex:(NSUInteger)index
+{
+  (void)sampler;
+  (void)lodMinClamp;
+  (void)lodMaxClamp;
+  (void)index;
+}
+
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers
+                  lodMinClamps:(const float *)lodMinClamps
+                  lodMaxClamps:(const float *)lodMaxClamps
+                     withRange:(NSRange)range
+{
+  (void)samplers;
+  (void)lodMinClamps;
+  (void)lodMaxClamps;
+  (void)range;
+}
+
+- (void)setFragmentBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (buffer == nil) {
+    _fsBuffers[index] = {};
+    return;
+  }
+  AcAdrenoMetalBuffer *Buf = static_cast<AcAdrenoMetalBuffer *> (buffer);
+  [_cmdBuf retainResource:Buf];
+  if (Buf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Buf.kmdHandle size:Buf.gpuBuffer.Size modified:NO];
+  }
+  _fsBuffers[index] = {true, Buf.gpuIova, Buf.gpuIova + static_cast<uint64_t> (offset)};
+}
+
+- (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+  if ((index < kMaxBindSlots) && _fsBuffers[index].Valid) {
+    _fsBuffers[index].GpuIova = _fsBuffers[index].BaseIova + static_cast<uint64_t> (offset);
+  }
+}
+
+- (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
+{
+  if ((index >= kMaxBindSlots) || (bytes == nullptr) || (length == 0u)) {
+    return;
+  }
+  uint64_t Iova = 0ULL;
+  if ([_cmdBuf uploadTransientBytes:bytes length:length outGpuIova:&Iova]) {
+    _fsBuffers[index] = {true, Iova, Iova};
+  }
+}
+
+- (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (texture == nil) {
+    _fsTextures[index] = {};
+    return;
+  }
+  AcAdrenoMetalTexture *Tex = static_cast<AcAdrenoMetalTexture *> (texture);
+  [_cmdBuf retainResource:Tex];
+  if (Tex.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:NO];
+  }
+  _fsTextures[index] = {true,
+                        Tex.gpuIova,
+                        static_cast<uint32_t> (Tex.width),
+                        static_cast<uint32_t> (Tex.height),
+                        Tex.bytesPerRow,
+                        Tex.adrenoFormat};
+}
+
+- (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setFragmentTexture:textures[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index
+{
+  if (index >= kMaxBindSlots) {
+    return;
+  }
+  if (sampler == nil) {
+    _fsSamplers[index] = {};
+    return;
+  }
+  AcAdrenoMetalSamplerState *Samp = static_cast<AcAdrenoMetalSamplerState *> (sampler);
+  [_cmdBuf retainResource:Samp];
+  AcAdreno::AcAirSamplerDesc Desc = Samp.samplerDesc;
+  Desc.Slot                       = static_cast<uint32_t> (index);
+  _fsSamplers[index]              = {true, Desc};
+}
+
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    [self setFragmentSamplerState:samplers[i] atIndex:(range.location + i)];
+  }
+}
+
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler
+                    lodMinClamp:(float)lodMinClamp
+                    lodMaxClamp:(float)lodMaxClamp
+                        atIndex:(NSUInteger)index
+{
+  (void)lodMinClamp;
+  (void)lodMaxClamp;
+  [self setFragmentSamplerState:sampler atIndex:index];
+}
+
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers
+                    lodMinClamps:(const float *)lodMinClamps
+                    lodMaxClamps:(const float *)lodMaxClamps
+                       withRange:(NSRange)range
+{
+  (void)lodMinClamps;
+  (void)lodMaxClamps;
+  [self setFragmentSamplerStates:samplers withRange:range];
+}
+
+- (AcAdreno::AcDrawDesc)buildCurrentDrawBase:(MTLPrimitiveType)primitiveType
+{
+  AcAdreno::AcDrawDesc Draw;
+  Draw.VertexShader   = _pipeline.vertexShader.get ();
+  Draw.FragmentShader = _pipeline.fragmentShader.get ();
+  Draw.PrimitiveType  = MtlPrimToAc (primitiveType);
+  Draw.BlendEnable    = _pipeline.blendEnable ? true : false;
+  Draw.WriteMask      = _pipeline.writeMask;
+  Draw.CullMode       = MtlCullToAc (_cullMode);
+  Draw.FrontFaceCCW   = (_frontWinding == MTLWindingCounterClockwise);
+
+  if (_hasViewport) {
+    Draw.HasViewport   = true;
+    Draw.ViewportX     = static_cast<float> (_viewport.originX);
+    Draw.ViewportY     = static_cast<float> (_viewport.originY);
+    Draw.ViewportW     = static_cast<float> (_viewport.width);
+    Draw.ViewportH     = static_cast<float> (_viewport.height);
+    Draw.ViewportZNear = static_cast<float> (_viewport.znear);
+    Draw.ViewportZFar  = static_cast<float> (_viewport.zfar);
+  }
+  if (_hasScissor) {
+    Draw.HasScissor = true;
+    Draw.ScissorX   = static_cast<uint32_t> (_scissor.x);
+    Draw.ScissorY   = static_cast<uint32_t> (_scissor.y);
+    Draw.ScissorW   = static_cast<uint32_t> (_scissor.width);
+    Draw.ScissorH   = static_cast<uint32_t> (_scissor.height);
+  }
+
+  for (uint32_t i = 0; i < kMaxBindSlots; ++i) {
+    if (_vsBuffers[i].Valid) {
+      Draw.VsBuffers.push_back ({i, _vsBuffers[i].GpuIova});
+    }
+    if (_fsBuffers[i].Valid) {
+      Draw.FsBuffers.push_back ({i, _fsBuffers[i].GpuIova});
+    }
+    if (_fsTextures[i].Valid) {
+      Draw.FsTextures.push_back ({i, _fsTextures[i].GpuIova, _fsTextures[i].Width, _fsTextures[i].Height,
+                                  _fsTextures[i].BytesPerRow, _fsTextures[i].Format});
+    }
+    if (_fsSamplers[i].Valid) {
+      Draw.FsSamplers.push_back (_fsSamplers[i].Desc);
+    }
+  }
+  return Draw;
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+          baseInstance:(NSUInteger)baseInstance
+{
+  if ((_pipeline == nil) || !_pipeline.vertexShader || !_pipeline.fragmentShader || (vertexCount == 0u) ||
+      (instanceCount == 0u)) {
+    return;
+  }
+  AcAdreno::AcDrawDesc Draw = [self buildCurrentDrawBase:primitiveType];
+  Draw.FirstVertex          = static_cast<uint32_t> (vertexStart);
+  Draw.VertexCount          = static_cast<uint32_t> (vertexCount);
+  Draw.InstanceCount        = static_cast<uint32_t> (instanceCount);
+  Draw.BaseInstance         = static_cast<uint32_t> (baseInstance);
+  _passDesc.Draws.push_back (std::move (Draw));
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+         instanceCount:(NSUInteger)instanceCount
+{
+  [self drawPrimitives:primitiveType
+           vertexStart:vertexStart
+           vertexCount:vertexCount
+         instanceCount:instanceCount
+          baseInstance:0u];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+           vertexStart:(NSUInteger)vertexStart
+           vertexCount:(NSUInteger)vertexCount
+{
+  [self drawPrimitives:primitiveType vertexStart:vertexStart vertexCount:vertexCount instanceCount:1u baseInstance:0u];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance
+{
+  if ((_pipeline == nil) || !_pipeline.vertexShader || !_pipeline.fragmentShader || (indexBuffer == nil) ||
+      (indexCount == 0u) || (instanceCount == 0u)) {
+    return;
+  }
+  AcAdrenoMetalBuffer *IdxBuf = static_cast<AcAdrenoMetalBuffer *> (indexBuffer);
+  [_cmdBuf retainResource:IdxBuf];
+  if (IdxBuf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:IdxBuf.kmdHandle size:IdxBuf.gpuBuffer.Size modified:NO];
+  }
+
+  AcAdreno::AcDrawDesc Draw = [self buildCurrentDrawBase:primitiveType];
+  Draw.Indexed              = true;
+  Draw.IndexTypeU32         = (indexType == MTLIndexTypeUInt32);
+  Draw.IndexGpuIova         = IdxBuf.gpuIova + static_cast<uint64_t> (indexBufferOffset);
+  Draw.IndexCount           = static_cast<uint32_t> (indexCount);
+  Draw.FirstVertex          = static_cast<uint32_t> (baseVertex);
+  Draw.InstanceCount        = static_cast<uint32_t> (instanceCount);
+  Draw.BaseInstance         = static_cast<uint32_t> (baseInstance);
+  _passDesc.Draws.push_back (std::move (Draw));
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instanceCount
+{
+  [self drawIndexedPrimitives:primitiveType
+                   indexCount:indexCount
+                    indexType:indexType
+                  indexBuffer:indexBuffer
+            indexBufferOffset:indexBufferOffset
+                instanceCount:instanceCount
+                   baseVertex:0
+                 baseInstance:0u];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+{
+  [self drawIndexedPrimitives:primitiveType
+                   indexCount:indexCount
+                    indexType:indexType
+                  indexBuffer:indexBuffer
+            indexBufferOffset:indexBufferOffset
+                instanceCount:1u
+                   baseVertex:0
+                 baseInstance:0u];
+}
+
+- (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages
+{
+  (void)fence;
+  (void)stages;
+}
+
+- (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages
+{
+  (void)fence;
+  (void)stages;
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage
+{
+  (void)usage;
+  [_cmdBuf retainResource:resource];
+}
+
+- (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage stages:(MTLRenderStages)stages
+{
+  (void)usage;
+  (void)stages;
+  [_cmdBuf retainResource:resource];
+}
+
+- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+{
+  (void)usage;
+  for (NSUInteger i = 0; i < count; ++i) {
+    [_cmdBuf retainResource:resources[i]];
+  }
+}
+
+- (void)useResources:(const id<MTLResource> *)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage
+              stages:(MTLRenderStages)stages
+{
+  (void)usage;
+  (void)stages;
+  for (NSUInteger i = 0; i < count; ++i) {
+    [_cmdBuf retainResource:resources[i]];
+  }
+}
+
+- (void)endEncoding
+{
+  if ((_color0Tex != nil) && (_passDesc.ClearColor || !_passDesc.Draws.empty ())) {
+    AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
+    if (PoolEntry != nullptr) {
+      _passDesc.ScratchTsIova = PoolEntry->ScratchTs.GpuIova;
+      AcAdreno::AcPm4Stream Pm4;
+      std::string           Err;
+      if (AcAdreno::EmitSysmemRenderPass (Pm4, PoolEntry->Pool, _passDesc, &Err)) {
+        AcAdreno::AcPoolSlice Ib;
+        if (Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
+          AcAdreno::AcCommandOp Op;
+          Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
+          Op.IbIova   = Ib.GpuIova;
+          Op.IbDwords = Pm4.Count ();
+          [_cmdBuf appendCommandOp:Op];
+        }
+      } else {
+        NSLog (@"AcAdrenoMetalRenderCommandEncoder: EmitSysmemRenderPass failed: %s", Err.c_str ());
+      }
+    }
+  }
+  [super endEncoding];
+}
+
+@end
+
+// ============================================================================
+// AcAdrenoMetalBlitCommandEncoder
+// ============================================================================
+
+@implementation AcAdrenoMetalBlitCommandEncoder {
+  AcAdrenoMetalCommandBuffer *_cmdBuf;
+  uint64_t                    _uniqueID;
+}
+
++ (void)load
+{
+  AcAttachRuntimeProtocol (self, "MTLBlitCommandEncoderSPI");
+}
+
+- (instancetype)initWithCommandBuffer:(AcAdrenoMetalCommandBuffer *)commandBuffer
+{
+  self = [super initWithCommandBuffer:commandBuffer];
+  if (self == nil) {
+    return nil;
+  }
+  _cmdBuf   = commandBuffer;
+  _uniqueID = [commandBuffer.adrenoDevice nextEncoderUniqueID];
+  return self;
+}
+
+- (NSUInteger)getType
+{
+  return 2u; // Blit encoder
+}
+
+- (uint64_t)getDriverUniqueID
+{
+  return _uniqueID;
+}
+
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value
+{
+  if ((buffer == nil) || (range.length == 0u)) {
+    return;
+  }
+  AcAdrenoMetalBuffer *Buf = static_cast<AcAdrenoMetalBuffer *> (buffer);
+  [_cmdBuf retainResource:Buf];
+  if (Buf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Buf.kmdHandle size:Buf.gpuBuffer.Size modified:YES];
+  }
+
+  AcAdreno::AcCommandOp Op;
+  Op.Kind      = AcAdreno::AcCommandOpKind::HostFillBuffer;
+  Op.DstHandle = Buf.kmdHandle;
+  Op.DstCpuPtr = Buf.gpuBuffer.CpuPtr;
+  Op.DstSize   = Buf.gpuBuffer.Size;
+  Op.DstOffset = static_cast<uint64_t> (range.location);
+  Op.CopyBytes = static_cast<uint64_t> (range.length);
+  Op.FillValue = value;
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+              toBuffer:(id<MTLBuffer>)destinationBuffer
+     destinationOffset:(NSUInteger)destinationOffset
+                  size:(NSUInteger)size
+{
+  if ((sourceBuffer == nil) || (destinationBuffer == nil) || (size == 0u)) {
+    return;
+  }
+  AcAdrenoMetalBuffer *Src = static_cast<AcAdrenoMetalBuffer *> (sourceBuffer);
+  AcAdrenoMetalBuffer *Dst = static_cast<AcAdrenoMetalBuffer *> (destinationBuffer);
+  [_cmdBuf retainResource:Src];
+  [_cmdBuf retainResource:Dst];
+  if (Src.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Src.kmdHandle size:Src.gpuBuffer.Size modified:NO];
+  }
+  if (Dst.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.gpuBuffer.Size modified:YES];
+  }
+
+  AcAdreno::AcCommandOp Op;
+  Op.Kind      = AcAdreno::AcCommandOpKind::HostCopyBuffer;
+  Op.SrcHandle = Src.kmdHandle;
+  Op.SrcCpuPtr = Src.gpuBuffer.CpuPtr;
+  Op.SrcSize   = Src.gpuBuffer.Size;
+  Op.SrcOffset = static_cast<uint64_t> (sourceOffset);
+  Op.DstHandle = Dst.kmdHandle;
+  Op.DstCpuPtr = Dst.gpuBuffer.CpuPtr;
+  Op.DstSize   = Dst.gpuBuffer.Size;
+  Op.DstOffset = static_cast<uint64_t> (destinationOffset);
+  Op.CopyBytes = static_cast<uint64_t> (size);
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+           sourceOrigin:(MTLOrigin)sourceOrigin
+             sourceSize:(MTLSize)sourceSize
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+      destinationOrigin:(MTLOrigin)destinationOrigin
+{
+  (void)sourceSlice;
+  (void)sourceLevel;
+  (void)destinationSlice;
+  (void)destinationLevel;
+  if ((sourceTexture == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
+    return;
+  }
+
+  AcAdrenoMetalTexture *Src = static_cast<AcAdrenoMetalTexture *> (sourceTexture);
+  AcAdrenoMetalTexture *Dst = static_cast<AcAdrenoMetalTexture *> (destinationTexture);
+  [_cmdBuf retainResource:Src];
+  [_cmdBuf retainResource:Dst];
+  if (Src.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Src.kmdHandle size:Src.backingSize modified:NO];
+  }
+  if (Dst.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
+  }
+
+  // Prefer hardware A2D 2D copy when both textures are linear 64B-aligned 32-bit/8-bit surfaces.
+  bool CanUseA2d = ((Src.bytesPerRow & 63u) == 0u) && ((Dst.bytesPerRow & 63u) == 0u) && (Src.gpuIova != 0ULL) &&
+                   (Dst.gpuIova != 0ULL) && (AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat) == 4u) &&
+                   (AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat) == 4u);
+  if (CanUseA2d) {
+    AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
+    if (PoolEntry != nullptr) {
+      AcAdreno::AcBlit2DCopyDesc Desc;
+      Desc.SrcGpuIova     = Src.gpuIova;
+      Desc.SrcWidth       = static_cast<uint32_t> (Src.width);
+      Desc.SrcHeight      = static_cast<uint32_t> (Src.height);
+      Desc.SrcBytesPerRow = Src.bytesPerRow;
+      Desc.SrcFormat      = Src.adrenoFormat;
+      Desc.SrcX           = static_cast<uint32_t> (sourceOrigin.x);
+      Desc.SrcY           = static_cast<uint32_t> (sourceOrigin.y);
+      Desc.DstGpuIova     = Dst.gpuIova;
+      Desc.DstWidth       = static_cast<uint32_t> (Dst.width);
+      Desc.DstHeight      = static_cast<uint32_t> (Dst.height);
+      Desc.DstBytesPerRow = Dst.bytesPerRow;
+      Desc.DstFormat      = Dst.adrenoFormat;
+      Desc.DstX           = static_cast<uint32_t> (destinationOrigin.x);
+      Desc.DstY           = static_cast<uint32_t> (destinationOrigin.y);
+      Desc.CopyWidth      = static_cast<uint32_t> (sourceSize.width);
+      Desc.CopyHeight     = static_cast<uint32_t> (sourceSize.height);
+      Desc.ScratchTsIova  = PoolEntry->ScratchTs.GpuIova;
+
+      AcAdreno::AcPm4Stream Pm4;
+      std::string           Err;
+      if (AcAdreno::EmitA2dTextureCopy (Pm4, Desc, &Err)) {
+        AcAdreno::AcPoolSlice Ib;
+        if (Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
+          AcAdreno::AcCommandOp Op;
+          Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
+          Op.IbIova   = Ib.GpuIova;
+          Op.IbDwords = Pm4.Count ();
+          [_cmdBuf appendCommandOp:Op];
+          return;
+        }
+      }
+    }
+  }
+
+  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  AcAdreno::AcCommandOp Op;
+  Op.Kind      = AcAdreno::AcCommandOpKind::HostCopyTexture;
+  Op.SrcHandle = Src.kmdHandle;
+  Op.SrcCpuPtr = Src.cpuPtr;
+  Op.SrcSize   = Src.backingSize;
+  Op.SrcOffset =
+    static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+  Op.SrcRowBytes = Src.bytesPerRow;
+  Op.SrcSurface  = Src.iosurface;
+  Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
+  Op.DstHandle   = Dst.kmdHandle;
+  Op.DstCpuPtr   = Dst.cpuPtr;
+  Op.DstSize     = Dst.backingSize;
+  Op.DstOffset =
+    static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow + static_cast<uint64_t> (destinationOrigin.x) * Bpp;
+  Op.DstRowBytes = Dst.bytesPerRow;
+  Op.DstSurface  = Dst.iosurface;
+  Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
+  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+  Op.Bpp         = Bpp;
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture
+{
+  if ((sourceTexture == nil) || (destinationTexture == nil)) {
+    return;
+  }
+  MTLSize Sz = MTLSizeMake (std::min (sourceTexture.width, destinationTexture.width),
+                            std::min (sourceTexture.height, destinationTexture.height), 1u);
+  [self copyFromTexture:sourceTexture
+            sourceSlice:0u
+            sourceLevel:0u
+           sourceOrigin:MTLOriginMake (0u, 0u, 0u)
+             sourceSize:Sz
+              toTexture:destinationTexture
+       destinationSlice:0u
+       destinationLevel:0u
+      destinationOrigin:MTLOriginMake (0u, 0u, 0u)];
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+{
+  (void)sourceBytesPerImage;
+  (void)destinationSlice;
+  (void)destinationLevel;
+  if ((sourceBuffer == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
+    return;
+  }
+
+  AcAdrenoMetalBuffer  *Src = static_cast<AcAdrenoMetalBuffer *> (sourceBuffer);
+  AcAdrenoMetalTexture *Dst = static_cast<AcAdrenoMetalTexture *> (destinationTexture);
+  [_cmdBuf retainResource:Src];
+  [_cmdBuf retainResource:Dst];
+  if (Src.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Src.kmdHandle size:Src.gpuBuffer.Size modified:NO];
+  }
+  if (Dst.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
+  }
+
+  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat);
+  AcAdreno::AcCommandOp Op;
+  Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyBufferToTexture;
+  Op.SrcHandle   = Src.kmdHandle;
+  Op.SrcCpuPtr   = Src.gpuBuffer.CpuPtr;
+  Op.SrcSize     = Src.gpuBuffer.Size;
+  Op.SrcOffset   = static_cast<uint64_t> (sourceOffset);
+  Op.SrcRowBytes = (sourceBytesPerRow > 0u) ? static_cast<uint32_t> (sourceBytesPerRow)
+                                            : static_cast<uint32_t> (sourceSize.width * Bpp);
+  Op.DstHandle   = Dst.kmdHandle;
+  Op.DstCpuPtr   = Dst.cpuPtr;
+  Op.DstSize     = Dst.backingSize;
+  Op.DstOffset =
+    static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow + static_cast<uint64_t> (destinationOrigin.x) * Bpp;
+  Op.DstRowBytes = Dst.bytesPerRow;
+  Op.DstSurface  = Dst.iosurface;
+  Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
+  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+  Op.Bpp         = Bpp;
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+               sourceSlice:(NSUInteger)sourceSlice
+               sourceLevel:(NSUInteger)sourceLevel
+              sourceOrigin:(MTLOrigin)sourceOrigin
+                sourceSize:(MTLSize)sourceSize
+                  toBuffer:(id<MTLBuffer>)destinationBuffer
+         destinationOffset:(NSUInteger)destinationOffset
+    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+  destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+{
+  (void)sourceSlice;
+  (void)sourceLevel;
+  (void)destinationBytesPerImage;
+  if ((sourceTexture == nil) || (destinationBuffer == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
+    return;
+  }
+
+  AcAdrenoMetalTexture *Src = static_cast<AcAdrenoMetalTexture *> (sourceTexture);
+  AcAdrenoMetalBuffer  *Dst = static_cast<AcAdrenoMetalBuffer *> (destinationBuffer);
+  [_cmdBuf retainResource:Src];
+  [_cmdBuf retainResource:Dst];
+  if (Src.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Src.kmdHandle size:Src.backingSize modified:NO];
+  }
+  if (Dst.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.gpuBuffer.Size modified:YES];
+  }
+
+  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  AcAdreno::AcCommandOp Op;
+  Op.Kind      = AcAdreno::AcCommandOpKind::HostCopyTextureToBuffer;
+  Op.SrcHandle = Src.kmdHandle;
+  Op.SrcCpuPtr = Src.cpuPtr;
+  Op.SrcSize   = Src.backingSize;
+  Op.SrcOffset =
+    static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+  Op.SrcRowBytes = Src.bytesPerRow;
+  Op.SrcSurface  = Src.iosurface;
+  Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
+  Op.DstHandle   = Dst.kmdHandle;
+  Op.DstCpuPtr   = Dst.gpuBuffer.CpuPtr;
+  Op.DstSize     = Dst.gpuBuffer.Size;
+  Op.DstOffset   = static_cast<uint64_t> (destinationOffset);
+  Op.DstRowBytes = (destinationBytesPerRow > 0u) ? static_cast<uint32_t> (destinationBytesPerRow)
+                                                 : static_cast<uint32_t> (sourceSize.width * Bpp);
+  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+  Op.Bpp         = Bpp;
+  [_cmdBuf appendCommandOp:Op];
+}
+
+- (void)synchronizeResource:(id<MTLResource>)resource
+{
+  [_cmdBuf retainResource:resource];
+}
+
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+  (void)slice;
+  (void)level;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)generateMipmapsForTexture:(id<MTLTexture>)texture
+{
+  (void)texture;
+}
+
+- (void)updateFence:(id<MTLFence>)fence
+{
+  (void)fence;
+}
+
+- (void)waitForFence:(id<MTLFence>)fence
+{
+  (void)fence;
+}
+
+- (void)endEncoding
+{
+  [super endEncoding];
+}
+
+@end

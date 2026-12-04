@@ -1,5 +1,4 @@
 ---
-Language: Cpp
 BasedOnStyle: LLVM
 IndentWidth: 2
 ContinuationIndentWidth: 2

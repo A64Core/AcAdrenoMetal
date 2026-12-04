@@ -16,11 +16,18 @@
 namespace AcAdreno {
 
 enum class AcPixelFormat : uint8_t {
-  BGRA8Unorm  = 0,
-  RGBA8Unorm  = 1,
-  RGBA16Float = 2,
-  R8Unorm     = 3,
+  BGRA8Unorm     = 0,
+  RGBA8Unorm     = 1,
+  RGBA16Float    = 2,
+  R8Unorm        = 3,
+  BGRA8UnormSrgb = 4,
+  RGBA8UnormSrgb = 5,
+  RG8Unorm       = 6,
+  R32Float       = 7,
+  RGBA32Float    = 8,
 };
+
+uint32_t AcPixelFormatBytesPerPixel (AcPixelFormat Fmt);
 
 struct AcTextureBinding {
   uint32_t      Slot        = 0;
@@ -38,6 +45,7 @@ struct AcBufferBinding {
 
 struct AcComputeDispatchDesc {
   uint32_t                      GridGroups[3] = {1u, 1u, 1u};
+  uint32_t                      LocalSize[3]  = {0u, 0u, 0u}; // 0 => use compiled Shader.WorkgroupSize
   std::vector<AcBufferBinding>  Buffers;
   std::vector<AcTextureBinding> Textures;
   std::vector<AcAirSamplerDesc> Samplers;
@@ -47,14 +55,55 @@ struct AcComputeDispatchDesc {
 struct AcDrawDesc {
   const AcCompiledShader       *VertexShader   = nullptr;
   const AcCompiledShader       *FragmentShader = nullptr;
+  uint32_t                      PrimitiveType  = 0u; // 0=TriList, 1=TriStrip, 2=LineList, 3=LineStrip, 4=PointList
   uint32_t                      VertexCount    = 3u;
   uint32_t                      InstanceCount  = 1u;
   uint32_t                      FirstVertex    = 0u;
+  uint32_t                      BaseInstance   = 0u;
+  bool                          Indexed        = false;
+  bool                          IndexTypeU32   = false;
+  uint64_t                      IndexGpuIova   = 0ULL;
+  uint32_t                      IndexCount     = 0u;
+  bool                          HasViewport    = false;
+  float                         ViewportX      = 0.0f;
+  float                         ViewportY      = 0.0f;
+  float                         ViewportW      = 0.0f;
+  float                         ViewportH      = 0.0f;
+  float                         ViewportZNear  = 0.0f;
+  float                         ViewportZFar   = 1.0f;
+  bool                          HasScissor     = false;
+  uint32_t                      ScissorX       = 0u;
+  uint32_t                      ScissorY       = 0u;
+  uint32_t                      ScissorW       = 0u;
+  uint32_t                      ScissorH       = 0u;
+  uint8_t                       CullMode       = 0u; // 0=None, 1=Front, 2=Back
+  bool                          FrontFaceCCW   = false;
   bool                          BlendEnable    = false;
+  uint8_t                       WriteMask      = 0xFu;
   std::vector<AcBufferBinding>  VsBuffers;
   std::vector<AcBufferBinding>  FsBuffers;
   std::vector<AcTextureBinding> FsTextures;
   std::vector<AcAirSamplerDesc> FsSamplers;
+};
+
+struct AcBlit2DCopyDesc {
+  uint64_t      SrcGpuIova     = 0ULL;
+  uint32_t      SrcWidth       = 0u;
+  uint32_t      SrcHeight      = 0u;
+  uint32_t      SrcBytesPerRow = 0u;
+  AcPixelFormat SrcFormat      = AcPixelFormat::BGRA8Unorm;
+  uint32_t      SrcX           = 0u;
+  uint32_t      SrcY           = 0u;
+  uint64_t      DstGpuIova     = 0ULL;
+  uint32_t      DstWidth       = 0u;
+  uint32_t      DstHeight      = 0u;
+  uint32_t      DstBytesPerRow = 0u;
+  AcPixelFormat DstFormat      = AcPixelFormat::BGRA8Unorm;
+  uint32_t      DstX           = 0u;
+  uint32_t      DstY           = 0u;
+  uint32_t      CopyWidth      = 0u;
+  uint32_t      CopyHeight     = 0u;
+  uint64_t      ScratchTsIova  = 0ULL;
 };
 
 struct AcRenderPassDesc {
@@ -141,5 +190,8 @@ bool EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledS
 // Emits an Adreno A6xx SYSMEM Direct Render Pass IB into Cs.
 bool EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDesc &Pass,
                            std::string *OutError = nullptr);
+
+// Emits an Adreno A6xx A2D 2D texture-to-texture copy IB into Cs.
+bool EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *OutError = nullptr);
 
 } // namespace AcAdreno

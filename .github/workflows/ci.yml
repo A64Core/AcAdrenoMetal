@@ -23,30 +23,26 @@ jobs:
         run: |
           brew install llvm ninja
           python3 -m pip install --break-system-packages mako pyyaml
+          lipo -info "$(brew --prefix llvm)/lib/libLLVMCore.a" || true
 
-      - name: Configure and build AcAdrenoMetal
+      - name: Cache minimal arm64e LLVM 23 static libraries
+        uses: actions/cache@v4
+        with:
+          path: build/deps/llvm-23.1.6-arm64e
+          key: llvm-23.1.6-macos-arm64e-minimal-v1
+
+      - name: Build universal AcAdrenoMetal.bundle and smoke tests
         run: |
-          LLVM_PREFIX="$(brew --prefix llvm)"
-          SDK_PATH="$(xcrun --show-sdk-path)"
-          "${LLVM_PREFIX}/bin/clang++" --version
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_C_COMPILER="${LLVM_PREFIX}/bin/clang" \
-            -DCMAKE_CXX_COMPILER="${LLVM_PREFIX}/bin/clang++" \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
-            -DLLVM_DIR="${LLVM_PREFIX}/lib/cmake/llvm"
-          ninja -C build
+          make bundle
+          make test
 
-      - name: Run unit tests
-        run: ctest --test-dir build --output-on-failure
-
-      - name: Stage macOS artifact
+      - name: Verify artifact dependencies and checksums
         run: |
-          file build/adreno_hw_smoke
-          otool -L build/adreno_hw_smoke
-          mkdir -p dist
-          cp build/adreno_hw_smoke dist/
-          (cd dist && shasum -a 256 adreno_hw_smoke > SHA256SUMS)
+          if otool -L dist/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: AcAdrenoMetal.bundle links against non-system dylib!"
+            exit 1
+          fi
+          (cd dist && shasum -a 256 AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal metal_api_smoke adreno_hw_smoke > SHA256SUMS)
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
@@ -98,11 +94,12 @@ jobs:
 
       - name: Install clang-format 23
         run: |
-          pipx install 'clang-format>=23,<24'
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format-23
 
       - name: Check code formatting
         run: |
-          clang-format --version
-          find include src tests -type f \( -name '*.h' -o -name '*.cpp' -o -name '*.mm' \) -print0 \
-            | xargs -0 clang-format --dry-run --Werror
+          find include src tests -type f \( -name '*.h' -o -name '*.hpp' -o -name '*.c' -o -name '*.cpp' -o -name '*.mm' \) -print0 \
+            | xargs -0 clang-format-23 --dry-run --Werror

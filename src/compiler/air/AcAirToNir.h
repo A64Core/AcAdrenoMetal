@@ -19,6 +19,8 @@ struct AcAirToNirOptions {
   const std::unordered_map<std::string, uint32_t> *ExternalVaryingSlots = nullptr;
   // Workgroup size for compute shaders (defaults to 64x1x1 when not specified by caller).
   uint32_t WorkgroupSize[3] = {64u, 1u, 1u};
+  // When true, compile compute shaders for runtime-variable threadgroup dimensions via driver params.
+  bool VariableWorkgroupSize = false;
   // Run nir_validate_shader after translation and CFG structurization.
   bool ValidateNir = true;
 };

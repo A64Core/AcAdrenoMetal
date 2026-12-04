@@ -3,6 +3,9 @@
 
 cmake_minimum_required(VERSION 3.22)
 project(AcAdrenoMetal LANGUAGES C CXX)
+if(APPLE)
+  enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -99,3 +102,95 @@ add_test(NAME pm4_emitter COMMAND test_pm4_emitter)
 add_executable(adreno_hw_smoke tests/adreno_hw_smoke.cpp)
 target_link_libraries(adreno_hw_smoke PRIVATE ac_adreno_hw)
 add_test(NAME hw_smoke_mock COMMAND adreno_hw_smoke --mock)
+
+if(APPLE)
+  option(AC_BUILD_METAL_BUNDLE "Build macOS AcAdrenoMetal.bundle plugin and Metal API smoke CLI" ON)
+
+  if(AC_BUILD_METAL_BUNDLE)
+    add_library(AcAdrenoMetal MODULE
+      src/metal/AcAdrenoMetalDevice.mm
+      src/metal/AcAdrenoMetalResource.mm
+      src/metal/AcAdrenoMetalPipeline.mm
+      src/metal/AcAdrenoMetalCommand.mm
+      src/metal/AcAdrenoMetalEncoders.mm
+    )
+    set_target_properties(AcAdrenoMetal PROPERTIES
+      BUNDLE TRUE
+      BUNDLE_EXTENSION "bundle"
+      PREFIX ""
+      MACOSX_BUNDLE_INFO_PLIST "${CMAKE_SOURCE_DIR}/src/metal/Info.plist"
+    )
+    target_compile_options(AcAdrenoMetal PRIVATE
+      -fobjc-arc
+      -Wno-deprecated-declarations
+    )
+    target_link_libraries(AcAdrenoMetal PRIVATE
+      ac_adreno_hw
+      "-framework Foundation"
+      "-framework Metal"
+      "-framework IOSurface"
+      "-framework IOKit"
+      "-framework CoreFoundation"
+    )
+    target_link_options(AcAdrenoMetal PRIVATE
+      -Wl,-dead_strip
+      -Wl,-dead_strip_dylibs
+      -Wl,-U,_OBJC_CLASS_$__MTLDevice
+      -Wl,-U,_OBJC_METACLASS_$__MTLDevice
+      -Wl,-U,_OBJC_CLASS_$__MTLCommandQueue
+      -Wl,-U,_OBJC_METACLASS_$__MTLCommandQueue
+      -Wl,-U,_OBJC_CLASS_$__MTLCommandBuffer
+      -Wl,-U,_OBJC_METACLASS_$__MTLCommandBuffer
+      -Wl,-U,_OBJC_CLASS_$__MTLCommandEncoder
+      -Wl,-U,_OBJC_METACLASS_$__MTLCommandEncoder
+      -Wl,-U,_OBJC_CLASS_$__MTLResource
+      -Wl,-U,_OBJC_METACLASS_$__MTLResource
+      -Wl,-U,_OBJC_CLASS_$__MTLRenderPipelineState
+      -Wl,-U,_OBJC_METACLASS_$__MTLRenderPipelineState
+      -Wl,-U,_OBJC_CLASS_$__MTLComputePipelineState
+      -Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState
+      -Wl,-U,_OBJC_CLASS_$__MTLSamplerState
+      -Wl,-U,_OBJC_METACLASS_$__MTLSamplerState
+      -Wl,-U,_OBJC_CLASS_$__MTLDepthStencilState
+      -Wl,-U,_OBJC_METACLASS_$__MTLDepthStencilState
+      -Wl,-U,_OBJC_CLASS_$__MTLFence
+      -Wl,-U,_OBJC_METACLASS_$__MTLFence
+      -Wl,-U,_OBJC_CLASS_$__MTLObjectWithLabel
+      -Wl,-U,_OBJC_METACLASS_$__MTLObjectWithLabel
+      -Wl,-U,_OBJC_CLASS_$__MTLFunction
+      -Wl,-U,_OBJC_METACLASS_$__MTLFunction
+      -Wl,-U,_OBJC_CLASS_$_MTLTargetDeviceArchitecture
+      -Wl,-U,_OBJC_METACLASS_$_MTLTargetDeviceArchitecture
+    )
+
+    set(SMOKE_METAL_SRC "${CMAKE_SOURCE_DIR}/tests/smoke_shaders.metal")
+    set(SMOKE_AIR_OUT "${CMAKE_BINARY_DIR}/smoke_shaders.air")
+    set(SMOKE_METALLIB_OUT "${CMAKE_BINARY_DIR}/smoke_shaders.metallib")
+    set(SMOKE_METALLIB_HDR "${CMAKE_BINARY_DIR}/smoke_metallib_data.h")
+
+    add_custom_command(
+      OUTPUT "${SMOKE_METALLIB_HDR}"
+      COMMAND xcrun -sdk macosx metal -c "${SMOKE_METAL_SRC}" -o "${SMOKE_AIR_OUT}"
+      COMMAND xcrun -sdk macosx metallib "${SMOKE_AIR_OUT}" -o "${SMOKE_METALLIB_OUT}"
+      COMMAND python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('static const unsigned char kSmokeMetallibData[] = {' + ','.join(str(b) for b in d) + '};\n')" "${SMOKE_METALLIB_OUT}" "${SMOKE_METALLIB_HDR}"
+      DEPENDS "${SMOKE_METAL_SRC}"
+      COMMENT "Compiling smoke_shaders.metal to embedded AIR metallib"
+      VERBATIM
+    )
+
+    add_executable(metal_api_smoke
+      tests/metal_api_smoke.mm
+      "${SMOKE_METALLIB_HDR}"
+    )
+    target_include_directories(metal_api_smoke PRIVATE "${CMAKE_BINARY_DIR}")
+    target_compile_options(metal_api_smoke PRIVATE
+      -fobjc-arc
+      -Wno-deprecated-declarations
+    )
+    target_link_libraries(metal_api_smoke PRIVATE
+      "-framework Foundation"
+      "-framework Metal"
+      "-framework IOSurface"
+    )
+  endif()
+endif()

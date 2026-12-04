@@ -77,14 +77,28 @@ ToA6xxFormat (AcPixelFormat Fmt)
   switch (Fmt) {
     case AcPixelFormat::BGRA8Unorm:
     case AcPixelFormat::RGBA8Unorm:
+    case AcPixelFormat::BGRA8UnormSrgb:
+    case AcPixelFormat::RGBA8UnormSrgb:
       return FMT6_8_8_8_8_UNORM;
     case AcPixelFormat::RGBA16Float:
       return FMT6_16_16_16_16_FLOAT;
     case AcPixelFormat::R8Unorm:
       return FMT6_8_UNORM;
+    case AcPixelFormat::RG8Unorm:
+      return FMT6_8_8_UNORM;
+    case AcPixelFormat::R32Float:
+      return FMT6_32_FLOAT;
+    case AcPixelFormat::RGBA32Float:
+      return FMT6_32_32_32_32_FLOAT;
     default:
       return FMT6_8_8_8_8_UNORM;
   }
+}
+
+bool
+IsSrgbFormat (AcPixelFormat Fmt)
+{
+  return (Fmt == AcPixelFormat::BGRA8UnormSrgb) || (Fmt == AcPixelFormat::RGBA8UnormSrgb);
 }
 
 enum a3xx_color_swap
@@ -92,6 +106,7 @@ ToA6xxSwap (AcPixelFormat Fmt)
 {
   switch (Fmt) {
     case AcPixelFormat::BGRA8Unorm:
+    case AcPixelFormat::BGRA8UnormSrgb:
       return WXYZ; // [B, G, R, A] in memory
     default:
       return WZYX; // [R, G, B, A] in memory
@@ -102,12 +117,33 @@ uint32_t
 BytesPerPixel (AcPixelFormat Fmt)
 {
   switch (Fmt) {
+    case AcPixelFormat::RGBA32Float:
+      return 16u;
     case AcPixelFormat::RGBA16Float:
       return 8u;
+    case AcPixelFormat::RG8Unorm:
+      return 2u;
     case AcPixelFormat::R8Unorm:
       return 1u;
     default:
       return 4u;
+  }
+}
+
+enum pc_di_primtype
+ToA6xxPrimType (uint32_t PrimType)
+{
+  switch (PrimType) {
+    case 1u:
+      return DI_PT_TRISTRIP;
+    case 2u:
+      return DI_PT_LINELIST;
+    case 3u:
+      return DI_PT_LINESTRIP;
+    case 4u:
+      return DI_PT_POINTLIST;
+    default:
+      return DI_PT_TRILIST;
   }
 }
 
@@ -408,6 +444,12 @@ AcPm4Stream::UploadToPool (AcLinearPool &Pool, AcPoolSlice *OutSlice) const
   return Pool.Upload (mDwords.data (), SizeBytes (), 64u, OutSlice);
 }
 
+uint32_t
+AcPixelFormatBytesPerPixel (AcPixelFormat Fmt)
+{
+  return BytesPerPixel (Fmt);
+}
+
 void
 EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
 {
@@ -418,7 +460,8 @@ EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
   Out[0] = A6XX_TEX_MEMOBJ_0_FMT (ToA6xxFormat (Tex.Format)) | A6XX_TEX_MEMOBJ_0_TILE_MODE (TILE6_LINEAR) |
            A6XX_TEX_MEMOBJ_0_SWAP (ToA6xxSwap (Tex.Format)) | A6XX_TEX_MEMOBJ_0_SWIZ_X (A6XX_TEX_X) |
            A6XX_TEX_MEMOBJ_0_SWIZ_Y (A6XX_TEX_Y) | A6XX_TEX_MEMOBJ_0_SWIZ_Z (A6XX_TEX_Z) |
-           A6XX_TEX_MEMOBJ_0_SWIZ_W (A6XX_TEX_W) | A6XX_TEX_MEMOBJ_0_MIPLVLS (0u);
+           A6XX_TEX_MEMOBJ_0_SWIZ_W (A6XX_TEX_W) | A6XX_TEX_MEMOBJ_0_MIPLVLS (0u) |
+           (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
 
   // A6XX_TEX_MEMOBJ_1: width, height.
   Out[1] = A6XX_TEX_MEMOBJ_1_WIDTH (Tex.Width) | A6XX_TEX_MEMOBJ_1_HEIGHT (Tex.Height);
@@ -540,6 +583,13 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   uint32_t PreloadUnits = std::min (Shader.InstrLenUnits, kA6xxInstrCacheUnits);
   EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_CS_SHADER, 0u, PreloadUnits, IsaSlice.GpuIova);
 
+  uint32_t Lx = (Desc.LocalSize[0] != 0u) ? Desc.LocalSize[0] : std::max<uint32_t> (Shader.WorkgroupSize[0], 1u);
+  uint32_t Ly = (Desc.LocalSize[1] != 0u) ? Desc.LocalSize[1] : std::max<uint32_t> (Shader.WorkgroupSize[1], 1u);
+  uint32_t Lz = (Desc.LocalSize[2] != 0u) ? Desc.LocalSize[2] : std::max<uint32_t> (Shader.WorkgroupSize[2], 1u);
+  uint32_t Gx = std::max<uint32_t> (Desc.GridGroups[0], 1u);
+  uint32_t Gy = std::max<uint32_t> (Desc.GridGroups[1], 1u);
+  uint32_t Gz = std::max<uint32_t> (Desc.GridGroups[2], 1u);
+
   // 7. Upload driver params (workgroup size, num workgroups, workgroup offset = 0).
   if (Shader.DriverParamsSizeVec4 > 0u) {
     uint32_t Params[16] = {};
@@ -547,17 +597,17 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
     // vec4[0]: { num_workgroups.x, y, z, work_dim }
     // vec4[1]: { base_group.x, y, z, subgroup_size }
     // vec4[2]: { local_size.x, y, z, 0 }
-    Params[0]        = Desc.GridGroups[0];
-    Params[1]        = Desc.GridGroups[1];
-    Params[2]        = Desc.GridGroups[2];
+    Params[0]        = Gx;
+    Params[1]        = Gy;
+    Params[2]        = Gz;
     Params[3]        = 3u;
     Params[4]        = 0u;
     Params[5]        = 0u;
     Params[6]        = 0u;
     Params[7]        = (ThrSz == THREAD128) ? 128u : 64u;
-    Params[8]        = Shader.WorkgroupSize[0];
-    Params[9]        = Shader.WorkgroupSize[1];
-    Params[10]       = Shader.WorkgroupSize[2];
+    Params[8]        = Lx;
+    Params[9]        = Ly;
+    Params[10]       = Lz;
     Params[11]       = 0u;
     uint32_t NumVec4 = std::min<uint32_t> (Shader.DriverParamsSizeVec4, 4u);
     EmitLoadState6Direct (Cs, CP_LOAD_STATE6_FRAG, ST6_CONSTANTS, SB6_CS_SHADER, Shader.DriverParamsOffsetVec4, NumVec4,
@@ -574,12 +624,6 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   }
 
   // 9. Program NDRANGE & KERNEL_GROUP and launch CP_EXEC_CS.
-  uint32_t Lx = std::max<uint32_t> (Shader.WorkgroupSize[0], 1u);
-  uint32_t Ly = std::max<uint32_t> (Shader.WorkgroupSize[1], 1u);
-  uint32_t Lz = std::max<uint32_t> (Shader.WorkgroupSize[2], 1u);
-  uint32_t Gx = std::max<uint32_t> (Desc.GridGroups[0], 1u);
-  uint32_t Gy = std::max<uint32_t> (Desc.GridGroups[1], 1u);
-  uint32_t Gz = std::max<uint32_t> (Desc.GridGroups[2], 1u);
 
   Cs.Pkt4 (REG_A6XX_SP_CS_NDRANGE_0, 7u);
   Cs.Emit (A6XX_SP_CS_NDRANGE_0_KERNELDIM (3u) | A6XX_SP_CS_NDRANGE_0_LOCALSIZEX (Lx - 1u) |
@@ -819,7 +863,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (1u));
   Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, A6XX_RB_PS_OUTPUT_MASK_RT0 (0xFu));
   Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, A6XX_SP_PS_OUTPUT_MASK_RT0 (0xFu));
-  Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, IsSrgbFormat (Pass.ColorFormat) ? A6XX_RB_SRGB_CNTL_SRGB_MRT0 : 0u);
   Cs.EmitReg (REG_A6XX_RB_MRT (0u) + 2u, A6XX_RB_MRT_BUF_INFO_COLOR_FORMAT (ToA6xxFormat (Pass.ColorFormat)) |
                                            A6XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE (TILE6_LINEAR) |
                                            A6XX_RB_MRT_BUF_INFO_COLOR_SWAP (ToA6xxSwap (Pass.ColorFormat)));
@@ -849,11 +893,53 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       return false;
     }
 
+    // Per-draw dynamic viewport, scissor, and rasterizer cull/winding state.
+    if (Draw.HasViewport && (Draw.ViewportW > 0.0f) && (Draw.ViewportH > 0.0f)) {
+      float VpHalfW = 0.5f * Draw.ViewportW;
+      float VpHalfH = 0.5f * Draw.ViewportH;
+      float ZMin    = std::min (Draw.ViewportZNear, Draw.ViewportZFar);
+      float ZMax    = std::max (Draw.ViewportZNear, Draw.ViewportZFar);
+      Cs.Pkt4 (REG_A6XX_GRAS_CL_VIEWPORT (0u), 6u);
+      Cs.Emit (FloatToU32 (Draw.ViewportX + VpHalfW));
+      Cs.Emit (FloatToU32 (VpHalfW));
+      Cs.Emit (FloatToU32 (Draw.ViewportY + VpHalfH));
+      Cs.Emit (FloatToU32 (-VpHalfH));
+      Cs.Emit (FloatToU32 (Draw.ViewportZNear));
+      Cs.Emit (FloatToU32 (Draw.ViewportZFar - Draw.ViewportZNear));
+      Cs.Pkt4 (REG_A6XX_GRAS_CL_VIEWPORT_ZCLAMP (0u), 2u);
+      Cs.Emit (FloatToU32 (ZMin));
+      Cs.Emit (FloatToU32 (ZMax));
+      Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MIN, A6XX_RB_VIEWPORT_ZCLAMP_MIN (ZMin));
+      Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MAX, A6XX_RB_VIEWPORT_ZCLAMP_MAX (ZMax));
+    }
+
+    if (Draw.HasScissor && (Draw.ScissorW > 0u) && (Draw.ScissorH > 0u)) {
+      uint32_t Sx0 = std::min (Draw.ScissorX, Pass.Width - 1u);
+      uint32_t Sy0 = std::min (Draw.ScissorY, Pass.Height - 1u);
+      uint32_t Sx1 = std::min (Draw.ScissorX + Draw.ScissorW - 1u, Pass.Width - 1u);
+      uint32_t Sy1 = std::min (Draw.ScissorY + Draw.ScissorH - 1u, Pass.Height - 1u);
+      Cs.Pkt4 (REG_A6XX_GRAS_SC_VIEWPORT_SCISSOR (0u), 2u);
+      Cs.Emit (A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL_X (Sx0) | A6XX_GRAS_SC_VIEWPORT_SCISSOR_TL_Y (Sy0));
+      Cs.Emit (A6XX_GRAS_SC_VIEWPORT_SCISSOR_BR_X (Sx1) | A6XX_GRAS_SC_VIEWPORT_SCISSOR_BR_Y (Sy1));
+    }
+
+    uint32_t SuCntl = 0u;
+    if (Draw.CullMode == 1u) {
+      SuCntl |= A6XX_GRAS_SU_CNTL_CULL_FRONT;
+    } else if (Draw.CullMode == 2u) {
+      SuCntl |= A6XX_GRAS_SU_CNTL_CULL_BACK;
+    }
+    if (!Draw.FrontFaceCCW) {
+      SuCntl |= A6XX_GRAS_SU_CNTL_FRONT_CW;
+    }
+    Cs.EmitReg (REG_A6XX_GRAS_SU_CNTL, SuCntl);
+
     // Blend control for RT0.
+    uint32_t Mask = static_cast<uint32_t> (Draw.WriteMask & 0xFu);
     if (Draw.BlendEnable) {
       Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (0u),
                   A6XX_RB_MRT_CONTROL_COLOR_BLEND_EN | A6XX_RB_MRT_CONTROL_ALPHA_BLEND_EN |
-                    A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (0xFu));
+                    A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (Mask));
       Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (0u),
                   A6XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR (FACTOR_ONE) |
                     A6XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE (BLEND_DST_PLUS_SRC) |
@@ -863,7 +949,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                     A6XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR (FACTOR_ONE_MINUS_SRC_ALPHA));
     } else {
       Cs.EmitReg (REG_A6XX_RB_MRT_CONTROL (0u),
-                  A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (0xFu));
+                  A6XX_RB_MRT_CONTROL_ROP_CODE (ROP_COPY) | A6XX_RB_MRT_CONTROL_COMPONENT_ENABLE (Mask));
       Cs.EmitReg (REG_A6XX_RB_MRT_BLEND_CONTROL (0u), 0u);
     }
     Cs.EmitReg (REG_A6XX_RB_BLEND_CNTL, A6XX_RB_BLEND_CNTL_BLEND_READS_DEST (Draw.BlendEnable ? 1u : 0u) |
@@ -1115,15 +1201,27 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       return false;
     }
 
-    // ---- Emit CP_DRAW_INDX_OFFSET (non-indexed triangle list) ----
+    // ---- Emit CP_DRAW_INDX_OFFSET (non-indexed or DMA indexed) ----
     Cs.EmitReg (REG_A6XX_VFD_INDEX_OFFSET, Draw.FirstVertex);
-    Cs.EmitReg (REG_A6XX_VFD_INSTANCE_START_OFFSET, 0u);
-    Cs.Pkt7 (CP_DRAW_INDX_OFFSET, 3u);
-    Cs.Emit (CP_DRAW_INDX_OFFSET_0_PRIM_TYPE (DI_PT_TRILIST) |
-             CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT (DI_SRC_SEL_AUTO_INDEX) |
-             CP_DRAW_INDX_OFFSET_0_VIS_CULL (IGNORE_VISIBILITY));
-    Cs.Emit (Draw.InstanceCount);
-    Cs.Emit (Draw.VertexCount);
+    Cs.EmitReg (REG_A6XX_VFD_INSTANCE_START_OFFSET, Draw.BaseInstance);
+    enum pc_di_primtype Prim = ToA6xxPrimType (Draw.PrimitiveType);
+    if (Draw.Indexed && (Draw.IndexGpuIova != 0ULL) && (Draw.IndexCount > 0u)) {
+      enum a4xx_index_size IdxSz = Draw.IndexTypeU32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT;
+      Cs.Pkt7 (CP_DRAW_INDX_OFFSET, 7u);
+      Cs.Emit (CP_DRAW_INDX_OFFSET_0_PRIM_TYPE (Prim) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT (DI_SRC_SEL_DMA) |
+               CP_DRAW_INDX_OFFSET_0_VIS_CULL (IGNORE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_INDEX_SIZE (IdxSz));
+      Cs.Emit (Draw.InstanceCount);
+      Cs.Emit (Draw.IndexCount);
+      Cs.Emit (0u); // first index offset
+      Cs.Emit64 (Draw.IndexGpuIova);
+      Cs.Emit (Draw.IndexCount); // max indices
+    } else {
+      Cs.Pkt7 (CP_DRAW_INDX_OFFSET, 3u);
+      Cs.Emit (CP_DRAW_INDX_OFFSET_0_PRIM_TYPE (Prim) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT (DI_SRC_SEL_AUTO_INDEX) |
+               CP_DRAW_INDX_OFFSET_0_VIS_CULL (IGNORE_VISIBILITY));
+      Cs.Emit (Draw.InstanceCount);
+      Cs.Emit (Draw.VertexCount);
+    }
   }
 
   // 5. End-of-pass CCU color flush & UCHE flush to DRAM so CPU readback sees rendered pixels immediately.
@@ -1132,6 +1230,86 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 2u);
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
     Cs.EmitEventWriteTs (CACHE_FLUSH_TS, Pass.ScratchTsIova + 16ULL, 3u);
+  } else {
+    Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    Cs.EmitEventWrite (CACHE_FLUSH);
+  }
+  Cs.EmitWaitMemWrites ();
+  Cs.EmitWaitForIdle ();
+  return true;
+}
+
+bool
+EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *OutError)
+{
+  if ((Desc.SrcGpuIova == 0ULL) || (Desc.DstGpuIova == 0ULL) || (Desc.CopyWidth == 0u) || (Desc.CopyHeight == 0u) ||
+      (Desc.SrcWidth == 0u) || (Desc.SrcHeight == 0u) || (Desc.DstWidth == 0u) || (Desc.DstHeight == 0u)) {
+    SetErr (OutError, "Invalid A2D texture copy parameters");
+    return false;
+  }
+
+  uint32_t SrcPitch =
+    (Desc.SrcBytesPerRow != 0u) ? Desc.SrcBytesPerRow : ((Desc.SrcWidth * BytesPerPixel (Desc.SrcFormat) + 63u) & ~63u);
+  uint32_t DstPitch =
+    (Desc.DstBytesPerRow != 0u) ? Desc.DstBytesPerRow : ((Desc.DstWidth * BytesPerPixel (Desc.DstFormat) + 63u) & ~63u);
+  if (((SrcPitch & 63u) != 0u) || ((DstPitch & 63u) != 0u)) {
+    SetErr (OutError, "A2D texture copy requires 64-byte aligned pitches");
+    return false;
+  }
+
+  EmitA6xxStaticBaseline (Cs);
+  Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+  Cs.EmitWaitForIdle ();
+  Cs.EmitSetMarker (RM6_BLIT2DSCALE);
+
+  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
+                                      A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
+
+  enum a6xx_format DstFmt  = ToA6xxFormat (Desc.DstFormat);
+  enum a6xx_format SrcFmt  = ToA6xxFormat (Desc.SrcFormat);
+  uint32_t         BltCntl = A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (DstFmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
+  Cs.EmitReg (REG_A6XX_RB_A2D_BLT_CNTL, BltCntl);
+  Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, BltCntl);
+  Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
+              A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (DstFmt) | A6XX_SP_A2D_OUTPUT_INFO_HALF_PRECISION);
+
+  Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO,
+              A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (DstFmt) |
+                A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
+                A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (ToA6xxSwap (Desc.DstFormat)));
+  Cs.EmitReg64 (REG_A6XX_RB_A2D_DEST_BUFFER_BASE, Desc.DstGpuIova);
+  Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, A6XX_RB_A2D_DEST_BUFFER_PITCH (DstPitch));
+
+  Cs.EmitReg (REG_A6XX_TPL1_A2D_SRC_TEXTURE_INFO,
+              A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT (SrcFmt) |
+                A6XX_TPL1_A2D_SRC_TEXTURE_INFO_TILE_MODE (TILE6_LINEAR) |
+                A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP (ToA6xxSwap (Desc.SrcFormat)));
+  Cs.EmitReg (REG_A6XX_TPL1_A2D_SRC_TEXTURE_SIZE, A6XX_TPL1_A2D_SRC_TEXTURE_SIZE_WIDTH (Desc.SrcWidth - 1u) |
+                                                    A6XX_TPL1_A2D_SRC_TEXTURE_SIZE_HEIGHT (Desc.SrcHeight - 1u));
+  Cs.EmitReg64 (REG_A6XX_TPL1_A2D_SRC_TEXTURE_BASE, Desc.SrcGpuIova);
+  Cs.EmitReg (REG_A6XX_TPL1_A2D_SRC_TEXTURE_PITCH, A6XX_TPL1_A2D_SRC_TEXTURE_PITCH_PITCH (SrcPitch));
+
+  Cs.Pkt4 (REG_A6XX_GRAS_A2D_DEST_TL, 2u);
+  Cs.Emit (A6XX_GRAS_A2D_DEST_TL_X (Desc.DstX) | A6XX_GRAS_A2D_DEST_TL_Y (Desc.DstY));
+  Cs.Emit (A6XX_GRAS_A2D_DEST_BR_X (Desc.DstX + Desc.CopyWidth - 1u) |
+           A6XX_GRAS_A2D_DEST_BR_Y (Desc.DstY + Desc.CopyHeight - 1u));
+
+  Cs.Pkt4 (REG_A6XX_GRAS_A2D_SRC_XMIN, 4u);
+  Cs.Emit (A6XX_GRAS_A2D_SRC_XMIN (static_cast<int32_t> (Desc.SrcX)));
+  Cs.Emit (A6XX_GRAS_A2D_SRC_XMAX (static_cast<int32_t> (Desc.SrcX + Desc.CopyWidth)));
+  Cs.Emit (A6XX_GRAS_A2D_SRC_YMIN (static_cast<int32_t> (Desc.SrcY)));
+  Cs.Emit (A6XX_GRAS_A2D_SRC_YMAX (static_cast<int32_t> (Desc.SrcY + Desc.CopyHeight)));
+
+  Cs.Pkt7 (CP_BLIT, 1u);
+  Cs.Emit (CP_BLIT_0_OP (BLIT_OP_SCALE));
+
+  Cs.EmitWaitForIdle ();
+  if (Desc.ScratchTsIova != 0ULL) {
+    Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Desc.ScratchTsIova, 1u);
+    Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    Cs.EmitEventWriteTs (CACHE_FLUSH_TS, Desc.ScratchTsIova + 16ULL, 2u);
   } else {
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
     Cs.EmitEventWrite (CACHE_FLUSH);

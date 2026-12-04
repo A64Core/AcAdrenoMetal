@@ -414,9 +414,10 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
     mSh->info.num_ubos = 1u;
   }
   if (Bindings.Stage == AcShaderStage::Compute) {
-    mSh->info.workgroup_size[0] = mOpts.WorkgroupSize[0];
-    mSh->info.workgroup_size[1] = mOpts.WorkgroupSize[1];
-    mSh->info.workgroup_size[2] = mOpts.WorkgroupSize[2];
+    mSh->info.workgroup_size_variable = mOpts.VariableWorkgroupSize;
+    mSh->info.workgroup_size[0]       = mOpts.VariableWorkgroupSize ? 0u : mOpts.WorkgroupSize[0];
+    mSh->info.workgroup_size[1]       = mOpts.VariableWorkgroupSize ? 0u : mOpts.WorkgroupSize[1];
+    mSh->info.workgroup_size[2]       = mOpts.VariableWorkgroupSize ? 0u : mOpts.WorkgroupSize[2];
   }
 
   // Create NIR output variables.
