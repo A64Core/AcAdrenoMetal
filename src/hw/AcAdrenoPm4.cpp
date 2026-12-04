@@ -28,7 +28,7 @@ namespace {
 
 constexpr uint8_t  kInvalidReg          = 0xFCu;
 constexpr uint32_t kA6xxInstrCacheUnits = 64u;         // 64 * 128B = 8 KiB SP instruction cache
-constexpr uint32_t kA6xxSysmemCcuCntl   = 0x00100000u; // Full color CCU cache, SYSMEM offset 0
+constexpr uint32_t kA6xxSysmemColorOff  = 0x00080000u; // 512 KiB SYSMEM CCU color cache offset
 
 void
 SetErr (std::string *OutError, const std::string &Msg)
@@ -191,19 +191,17 @@ UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledS
       if (RangeBytes == 0u) {
         continue;
       }
-      // Align copy up to 16-byte vec4 boundary.
+      // Align copy up to 16-byte vec4 boundary and inline directly via SS6_DIRECT.
       uint32_t CopyBytes = (RangeBytes + 15u) & ~15u;
       if (Range.StartBytes + CopyBytes > Ubo0.size ()) {
         Ubo0.resize (Range.StartBytes + CopyBytes, 0u);
       }
-      AcPoolSlice UboSlice;
-      if (!Pool.Upload (Ubo0.data () + Range.StartBytes, CopyBytes, 16u, &UboSlice)) {
-        SetErr (OutError, "Pool OOM uploading UBO0 constants");
-        return false;
-      }
-      // CP_LOAD_STATE6 ST6_CONSTANTS unit = 1 vec4 (4 dwords) on A6xx.
-      EmitLoadState6Indirect (Cs, LoadOpcode, ST6_CONSTANTS, StateBlock, Range.OffsetVec4, CopyBytes / 16u,
-                              UboSlice.GpuIova);
+      uint32_t              NumDwords = CopyBytes / 4u;
+      std::vector<uint32_t> UboDwords (NumDwords, 0u);
+      std::memcpy (UboDwords.data (), Ubo0.data () + Range.StartBytes, CopyBytes);
+      (void)Pool;
+      EmitLoadState6Direct (Cs, LoadOpcode, ST6_CONSTANTS, StateBlock, Range.OffsetVec4, CopyBytes / 16u,
+                            UboDwords.data (), NumDwords);
     }
   }
 
@@ -295,6 +293,57 @@ CountStageSamplers (const AcCompiledShader &Shader, const std::vector<AcAirSampl
     Max = std::max (Max, S.Slot + 1u);
   }
   return Max;
+}
+
+// Emits baseline A6xx gen4 non-context and mode registers matching Mesa fd6_emit_restore.
+void
+EmitA6xxStaticBaseline (AcPm4Stream &Cs)
+{
+  Cs.Pkt7 (CP_SET_MODE, 1u);
+  Cs.Emit (0u);
+  Cs.EmitEventWrite (CACHE_INVALIDATE);
+  Cs.EmitWaitForIdle ();
+
+  Cs.EmitReg (REG_A6XX_SP_UPDATE_CNTL,
+              A6XX_SP_UPDATE_CNTL_VS_STATE | A6XX_SP_UPDATE_CNTL_HS_STATE | A6XX_SP_UPDATE_CNTL_DS_STATE |
+                A6XX_SP_UPDATE_CNTL_GS_STATE | A6XX_SP_UPDATE_CNTL_FS_STATE | A6XX_SP_UPDATE_CNTL_CS_STATE |
+                A6XX_SP_UPDATE_CNTL_CS_UAV | A6XX_SP_UPDATE_CNTL_GFX_UAV | A6XX_SP_UPDATE_CNTL_CS_SHARED_CONST |
+                A6XX_SP_UPDATE_CNTL_GFX_SHARED_CONST | A6XX_SP_UPDATE_CNTL_CS_BINDLESS (0x1Fu) |
+                A6XX_SP_UPDATE_CNTL_GFX_BINDLESS (0x1Fu));
+  Cs.EmitWaitForIdle ();
+
+  Cs.EmitReg (REG_A6XX_SP_MODE_CNTL,
+              A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CNTL_ISAMMODE (ISAMMODE_GL));
+  Cs.EmitReg (REG_A6XX_TPL1_MODE_CNTL,
+              A6XX_TPL1_MODE_CNTL_ISAMMODE (ISAMMODE_GL) | A6XX_TPL1_MODE_CNTL_TEXCOORDROUNDMODE (COORD_TRUNCATE) |
+                A6XX_TPL1_MODE_CNTL_ARRAYCOORDROUNDMODE (COORD_TRUNCATE) |
+                A6XX_TPL1_MODE_CNTL_NEARESTMIPSNAP (CLAMP_ROUND_TRUNCATE) | A6XX_TPL1_MODE_CNTL_DESTDATATYPEOVERRIDE);
+
+  Cs.EmitReg (REG_A6XX_SP_NC_MODE_CNTL_2, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_LB_MODE_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE, 0u);
+  Cs.EmitReg (REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3Fu);
+  Cs.EmitReg (REG_A6XX_TPL1_UNKNOWN_B605, 0x44u);
+  Cs.EmitReg (REG_A6XX_HLSQ_UNKNOWN_BE00, 0x80u);
+  Cs.EmitReg (REG_A6XX_HLSQ_UNKNOWN_BE01, 0u);
+  Cs.EmitReg (REG_A6XX_HLSQ_SHARED_CONSTS, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_UNKNOWN_9211, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_SC_SCREEN_SCISSOR_CNTL, 0u);
+
+  // Gen4 hardware tuning registers (unprotected in CP_PROTECT).
+  Cs.EmitReg (REG_A6XX_SP_UNKNOWN_AAF2, 0x00C00000u);
+  Cs.EmitReg (REG_A6XX_PC_MODE_CNTL, 0x1Fu);
+  Cs.EmitReg (REG_A6XX_PC_POWER_CNTL, 7u);
+  Cs.EmitReg (REG_A6XX_VFD_POWER_CNTL, 7u);
+  Cs.EmitReg (REG_A6XX_TPL1_DBG_ECO_CNTL, 0x04C00000u);
+  Cs.EmitReg (REG_A6XX_GRAS_DBG_ECO_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_SP_CHICKEN_BITS, 0x00001400u);
+  Cs.EmitReg (REG_A6XX_SP_DBG_ECO_CNTL, 0x01200000u);
+  Cs.EmitReg (REG_A6XX_HLSQ_DBG_ECO_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000400u);
+  Cs.EmitReg (REG_A6XX_UCHE_UNKNOWN_0E12, 1u);
+  Cs.EmitReg (REG_A6XX_RB_RBP_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_DBG_ECO_CNTL, 0x00100000u);
 }
 
 } // namespace
@@ -434,19 +483,11 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
     return false;
   }
 
-  // 2. Preamble: set CP mode 0, invalidate UCHE, enter RM6_COMPUTE.
-  Cs.Pkt7 (CP_SET_MODE, 1u);
-  Cs.Emit (0u);
-  Cs.EmitEventWrite (CACHE_INVALIDATE);
-  Cs.EmitWaitForIdle ();
+  // 2. Preamble: static baseline state, then enter RM6_COMPUTE.
+  EmitA6xxStaticBaseline (Cs);
   Cs.EmitSetMarker (RM6_COMPUTE);
 
-  // 3. SP_UPDATE_CNTL + SP_CS_CONST_CONFIG + SP_CS_CONFIG.
-  Cs.EmitReg (REG_A6XX_SP_UPDATE_CNTL, A6XX_SP_UPDATE_CNTL_VS_STATE | A6XX_SP_UPDATE_CNTL_HS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_DS_STATE | A6XX_SP_UPDATE_CNTL_GS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_FS_STATE | A6XX_SP_UPDATE_CNTL_CS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_CS_UAV | A6XX_SP_UPDATE_CNTL_GFX_UAV);
-
+  // 3. SP_CS_CONST_CONFIG + SP_CS_CONFIG.
   uint32_t ConstLen = std::max<uint32_t> (Shader.ConstLenVec4, 4u);
   Cs.EmitReg (REG_A6XX_SP_CS_CONST_CONFIG,
               A6XX_SP_CS_CONST_CONFIG_CONSTLEN (ConstLen) | A6XX_SP_CS_CONST_CONFIG_ENABLED);
@@ -480,6 +521,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_PARAM, 0u);
   Cs.EmitReg64 (REG_A6XX_SP_CS_PVT_MEM_BASE, 0ULL);
   Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_SIZE, 0u);
+  Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET, 0u);
 
   // 5. Workgroup ID / Local ID register routing (including LPAC WIE registers on a6xx_gen4).
   uint32_t WgReg    = Shader.CsWorkgroupIdRegId;
@@ -584,26 +626,23 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     (Pass.BytesPerRow != 0u) ? Pass.BytesPerRow : ((Pass.Width * BytesPerPixel (Pass.ColorFormat) + 63u) & ~63u);
 
   // 1. Baseline 3D restore state (matches Mesa fd6_emit_restore + fd6_emit_sysmem_prep).
-  Cs.Pkt7 (CP_SET_MODE, 1u);
-  Cs.Emit (0u);
-  Cs.EmitEventWrite (CACHE_INVALIDATE);
-  Cs.EmitWaitForIdle ();
-
-  Cs.EmitReg (REG_A6XX_SP_UPDATE_CNTL, A6XX_SP_UPDATE_CNTL_VS_STATE | A6XX_SP_UPDATE_CNTL_HS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_DS_STATE | A6XX_SP_UPDATE_CNTL_GS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_FS_STATE | A6XX_SP_UPDATE_CNTL_CS_STATE |
-                                         A6XX_SP_UPDATE_CNTL_CS_UAV | A6XX_SP_UPDATE_CNTL_GFX_UAV);
-  Cs.EmitWaitForIdle ();
+  EmitA6xxStaticBaseline (Cs);
 
   // Disable all inherited draw state groups & VFD buffers.
   Cs.Pkt7 (CP_SET_DRAW_STATE, 3u);
   Cs.Emit (CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS);
   Cs.Emit64 (0ULL);
 
-  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, kA6xxSysmemCcuCntl);
+  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
+                                      A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
+  Cs.EmitReg (REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_VERTEX | A6XX_VFD_MODE_CNTL_INSTANCE);
+  Cs.EmitReg (REG_A6XX_RB_MODE_CNTL, 0x10u);
+  Cs.EmitReg (REG_A6XX_GRAS_MODE_CNTL, 0x2u);
   Cs.EmitReg (REG_A6XX_GRAS_SC_CNTL, A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE (2u));
   Cs.EmitReg (REG_A6XX_VFD_RENDER_MODE, RENDERING_PASS);
-  Cs.EmitReg (REG_A6XX_VPC_SO_OVERRIDE, 0u);
+  Cs.EmitReg (REG_A6XX_VPC_SO_OVERRIDE, A6XX_VPC_SO_OVERRIDE_DISABLE);
   Cs.EmitReg (REG_A6XX_GRAS_LRZ_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_LRZ_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_DEPTH_CNTL, 0u);
@@ -726,6 +765,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
   // Program RB_MRT[0] for SYSMEM linear render target.
   Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (1u));
+  Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (1u));
   Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, A6XX_RB_PS_OUTPUT_MASK_RT0 (0xFu));
   Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, A6XX_SP_PS_OUTPUT_MASK_RT0 (0xFu));
   Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, 0u);
@@ -796,6 +836,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_PARAM, 0u);
     Cs.EmitReg64 (REG_A6XX_SP_VS_PVT_MEM_BASE, 0ULL);
     Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_SIZE, 0u);
+    Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET, 0u);
 
     // Link VS outputs -> VPC -> FS inputs.
     struct VsOutLink {
@@ -906,6 +947,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_PARAM, 0u);
     Cs.EmitReg64 (REG_A6XX_SP_PS_PVT_MEM_BASE, 0ULL);
     Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_SIZE, 0u);
+    Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET, 0u);
+    Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL,
+                A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_WAVE_CNTL_VARYINGS : 0u));
 
     // FS color0 output register routing.
     uint8_t Color0Reg  = 0u;
