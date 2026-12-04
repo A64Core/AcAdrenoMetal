@@ -140,7 +140,9 @@ MtlCullToAc (MTLCullMode Mode)
   }
 }
 
-- (void)setBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+           offsets:(const NSUInteger *)offsets
+         withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
@@ -180,7 +182,7 @@ MtlCullToAc (MTLCullMode Mode)
                       Tex.adrenoFormat};
 }
 
-- (void)setTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+- (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setTexture:textures[i] atIndex:(range.location + i)];
@@ -203,7 +205,7 @@ MtlCullToAc (MTLCullMode Mode)
   _samplers[index]                = {true, Desc};
 }
 
-- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setSamplerState:samplers[i] atIndex:(range.location + i)];
@@ -220,7 +222,7 @@ MtlCullToAc (MTLCullMode Mode)
   [self setSamplerState:sampler atIndex:index];
 }
 
-- (void)setSamplerStates:(const id<MTLSamplerState> *)samplers
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
             lodMinClamps:(const float *)lodMinClamps
             lodMaxClamps:(const float *)lodMaxClamps
                withRange:(NSRange)range
@@ -328,7 +330,9 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf retainResource:resource];
 }
 
-- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+- (void)useResources:(const id<MTLResource> __unsafe_unretained *)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage
 {
   (void)usage;
   for (NSUInteger i = 0; i < count; ++i) {
@@ -341,7 +345,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)heap;
 }
 
-- (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)count
+- (void)useHeaps:(const id<MTLHeap> __unsafe_unretained *)heaps count:(NSUInteger)count
 {
   (void)heaps;
   (void)count;
@@ -352,7 +356,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)scope;
 }
 
-- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)resources count:(NSUInteger)count
 {
   (void)resources;
   (void)count;
@@ -552,7 +556,9 @@ MtlCullToAc (MTLCullMode Mode)
   }
 }
 
-- (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+                 offsets:(const NSUInteger *)offsets
+               withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
@@ -576,7 +582,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)index;
 }
 
-- (void)setVertexTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+- (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
 {
   (void)textures;
   (void)range;
@@ -588,7 +594,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)index;
 }
 
-- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers withRange:(NSRange)range
 {
   (void)samplers;
   (void)range;
@@ -605,7 +611,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)index;
 }
 
-- (void)setVertexSamplerStates:(const id<MTLSamplerState> *)samplers
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
                   lodMinClamps:(const float *)lodMinClamps
                   lodMaxClamps:(const float *)lodMaxClamps
                      withRange:(NSRange)range
@@ -640,7 +646,9 @@ MtlCullToAc (MTLCullMode Mode)
   }
 }
 
-- (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range
+- (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+                   offsets:(const NSUInteger *)offsets
+                 withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:(range.location + i)];
@@ -680,7 +688,7 @@ MtlCullToAc (MTLCullMode Mode)
                         Tex.adrenoFormat};
 }
 
-- (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range
+- (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setFragmentTexture:textures[i] atIndex:(range.location + i)];
@@ -703,7 +711,7 @@ MtlCullToAc (MTLCullMode Mode)
   _fsSamplers[index]              = {true, Desc};
 }
 
-- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers withRange:(NSRange)range
 {
   for (NSUInteger i = 0; i < range.length; ++i) {
     [self setFragmentSamplerState:samplers[i] atIndex:(range.location + i)];
@@ -720,7 +728,7 @@ MtlCullToAc (MTLCullMode Mode)
   [self setFragmentSamplerState:sampler atIndex:index];
 }
 
-- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained *)samplers
                     lodMinClamps:(const float *)lodMinClamps
                     lodMaxClamps:(const float *)lodMaxClamps
                        withRange:(NSRange)range
@@ -901,7 +909,9 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf retainResource:resource];
 }
 
-- (void)useResources:(const id<MTLResource> *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage
+- (void)useResources:(const id<MTLResource> __unsafe_unretained *)resources
+               count:(NSUInteger)count
+               usage:(MTLResourceUsage)usage
 {
   (void)usage;
   for (NSUInteger i = 0; i < count; ++i) {
@@ -909,7 +919,7 @@ MtlCullToAc (MTLCullMode Mode)
   }
 }
 
-- (void)useResources:(const id<MTLResource> *)resources
+- (void)useResources:(const id<MTLResource> __unsafe_unretained *)resources
                count:(NSUInteger)count
                usage:(MTLResourceUsage)usage
               stages:(MTLRenderStages)stages

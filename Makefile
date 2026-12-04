@@ -42,6 +42,7 @@ $(LLVM_ARM64E_PREFIX)/lib/cmake/llvm/LLVMConfig.cmake:
 		tar -xf "$(DEPS_DIR)/$(LLVM_TARBALL)" -C "$(LLVM_SRC_DIR)" --strip-components=1 \
 			"llvm-project-$(LLVM_VERSION).src/llvm" \
 			"llvm-project-$(LLVM_VERSION).src/cmake" \
+			"llvm-project-$(LLVM_VERSION).src/libc" \
 			"llvm-project-$(LLVM_VERSION).src/third-party"; \
 		rm -f "$(DEPS_DIR)/$(LLVM_TARBALL)"; \
 	fi
