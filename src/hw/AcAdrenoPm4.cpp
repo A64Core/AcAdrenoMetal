@@ -1257,23 +1257,28 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
     return false;
   }
 
-  EmitA6xxStaticBaseline (Cs);
+  Cs.Pkt7 (CP_SET_MODE, 1u);
+  Cs.Emit (0u);
+  Cs.EmitEventWrite (CACHE_INVALIDATE);
   Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
   Cs.EmitWaitForIdle ();
   Cs.EmitSetMarker (RM6_BLIT2DSCALE);
 
-  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
-                                      A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
-                                      A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
-                                      A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
+  // Configure full CCU color cache at GMEM +1 MiB and quarter depth cache at 0 (matches KMD A2D path).
+  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL,
+              A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE | A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE |
+                A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
+                A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) | A6XX_RB_CCU_CNTL_COLOR_OFFSET (0x00100000u));
 
   enum a6xx_format DstFmt  = ToA6xxFormat (Desc.DstFormat);
   enum a6xx_format SrcFmt  = ToA6xxFormat (Desc.SrcFormat);
   uint32_t         BltCntl = A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (DstFmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
-  Cs.EmitReg (REG_A6XX_RB_A2D_BLT_CNTL, BltCntl);
+  Cs.Pkt4 (REG_A6XX_RB_A2D_BLT_CNTL, 2u);
+  Cs.Emit (BltCntl);
+  Cs.Emit (0u); // REG_A6XX_RB_A2D_PIXEL_CNTL (no blending)
   Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, BltCntl);
   Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
-              A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (DstFmt) | A6XX_SP_A2D_OUTPUT_INFO_HALF_PRECISION);
+              A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (DstFmt) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
 
   Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO,
               A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (DstFmt) |

@@ -359,14 +359,19 @@ Test5IOSurfaceZeroCopy (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibr
   [Cb waitUntilCompleted];
 
   IOSurfaceLock (Surf, kIOSurfaceLockReadOnly, nullptr);
-  const auto *Base   = static_cast<const uint8_t *> (IOSurfaceGetBaseAddress (Surf));
-  size_t      Stride = IOSurfaceGetBytesPerRow (Surf);
-  uint32_t    Center = *reinterpret_cast<const uint32_t *> (Base + (kHeight / 2u) * Stride + (kWidth / 2u) * 4u);
+  const auto *Base    = static_cast<const uint8_t *> (IOSurfaceGetBaseAddress (Surf));
+  size_t      Stride  = IOSurfaceGetBytesPerRow (Surf);
+  size_t      AllocSz = IOSurfaceGetAllocSize (Surf);
+  uint32_t    Pixel0  = *reinterpret_cast<const uint32_t *> (Base);
+  uint32_t    Center  = *reinterpret_cast<const uint32_t *> (Base + (kHeight / 2u) * Stride + (kWidth / 2u) * 4u);
   IOSurfaceUnlock (Surf, kIOSurfaceLockReadOnly, nullptr);
   CFRelease (Surf);
 
   if (Center != 0xFFFF0000u) {
-    fprintf (stderr, "[5/6 IOSurface Zero-Copy] FAIL: IOSurface center=0x%08x expected=0xFFFF0000\n", Center);
+    fprintf (
+      stderr,
+      "[5/6 IOSurface Zero-Copy] FAIL: IOSurface center=0x%08x p0=0x%08x stride=%zu alloc=%zu expected=0xFFFF0000\n",
+      Center, Pixel0, Stride, AllocSz);
     return false;
   }
 
