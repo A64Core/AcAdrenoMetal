@@ -1,0 +1,257 @@
+/*
+ * Copyright (c) 2026, A64Core Contributors. All rights reserved.
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include "compiler/ir3/AcIr3Compiler.h"
+#include "hw/AcAdrenoPm4.h"
+#include "kmd/AcAdrenoKmd.h"
+
+namespace {
+
+bool
+AssembleIr (const char *IrText, std::vector<uint8_t> &OutBc)
+{
+  llvm::LLVMContext  Ctx;
+  llvm::SMDiagnostic Err;
+  auto               Mod = llvm::parseAssemblyString (IrText, Err, Ctx);
+  if (!Mod) {
+    Err.print ("test_pm4_emitter", llvm::errs ());
+    return false;
+  }
+  llvm::SmallVector<char, 4096> Buf;
+  llvm::raw_svector_ostream     Os (Buf);
+  llvm::WriteBitcodeToFile (*Mod, Os);
+  OutBc.assign (reinterpret_cast<const uint8_t *> (Buf.data ()),
+                reinterpret_cast<const uint8_t *> (Buf.data () + Buf.size ()));
+  return true;
+}
+
+uint32_t
+OddParity (uint32_t V)
+{
+  return 1u - (static_cast<uint32_t> (__builtin_popcount (V)) & 1u);
+}
+
+// Walks every Type-4 and Type-7 packet in an Adreno A6xx IB and verifies header parity and exact length.
+bool
+ValidatePm4Stream (const uint32_t *Dwords, uint32_t Count, uint32_t *OutPkt4Count, uint32_t *OutPkt7Count)
+{
+  uint32_t Pos = 0u;
+  uint32_t N4  = 0u;
+  uint32_t N7  = 0u;
+  while (Pos < Count) {
+    uint32_t Hdr  = Dwords[Pos++];
+    uint32_t Type = (Hdr >> 28) & 0xFu;
+    if (Type == 4u) {
+      uint32_t Cnt    = Hdr & 0x7Fu;
+      uint32_t CntPar = (Hdr >> 7) & 1u;
+      uint32_t Reg    = (Hdr >> 8) & 0x3FFFFu;
+      uint32_t RegPar = (Hdr >> 27) & 1u;
+      if ((CntPar != OddParity (Cnt)) || (RegPar != OddParity (Reg)) || (Pos + Cnt > Count)) {
+        fprintf (stderr, "FAIL: invalid PKT4 at dword %u (hdr=0x%08x)\n", Pos - 1u, Hdr);
+        return false;
+      }
+      Pos += Cnt;
+      ++N4;
+    } else if (Type == 7u) {
+      uint32_t Cnt    = Hdr & 0x7FFFu;
+      uint32_t CntPar = (Hdr >> 15) & 1u;
+      uint32_t Op     = (Hdr >> 16) & 0x7Fu;
+      uint32_t OpPar  = (Hdr >> 23) & 1u;
+      if ((CntPar != OddParity (Cnt)) || (OpPar != OddParity (Op)) || (Pos + Cnt > Count)) {
+        fprintf (stderr, "FAIL: invalid PKT7 at dword %u (hdr=0x%08x)\n", Pos - 1u, Hdr);
+        return false;
+      }
+      Pos += Cnt;
+      ++N7;
+    } else {
+      fprintf (stderr, "FAIL: unexpected PM4 packet type %u at dword %u\n", Type, Pos - 1u);
+      return false;
+    }
+  }
+  *OutPkt4Count = N4;
+  *OutPkt7Count = N7;
+  return true;
+}
+
+} // namespace
+
+int
+main ()
+{
+  AcAdreno::AcIr3Compiler Compiler (0x06090000ULL);
+  if (!Compiler.IsValid ()) {
+    fprintf (stderr, "FAIL: AcIr3Compiler init failed\n");
+    return 1;
+  }
+
+  AcAdreno::AcAdrenoKmd Kmd;
+  if (!Kmd.OpenOfflineMock (0x06090000u)) {
+    fprintf (stderr, "FAIL: OpenOfflineMock failed\n");
+    return 1;
+  }
+
+  AcAdreno::AcGpuBuffer PoolBuf;
+  if (!Kmd.AllocBuffer (1024u * 1024u, true, &PoolBuf)) {
+    fprintf (stderr, "FAIL: AllocBuffer pool failed\n");
+    return 1;
+  }
+  AcAdreno::AcLinearPool Pool (PoolBuf);
+
+  // 1. Compile and emit Compute Dispatch PM4.
+  static const char kCsIr[] = R"IR(
+define void @cs_mul2(ptr addrspace(1) %inBuf, ptr addrspace(1) %outBuf, i32 %gid) {
+  %i64 = zext i32 %gid to i64
+  %pIn = getelementptr inbounds float, ptr addrspace(1) %inBuf, i64 %i64
+  %v = load float, ptr addrspace(1) %pIn, align 4
+  %m = fmul float %v, 2.0
+  %r = fadd float %m, 5.0
+  %pOut = getelementptr inbounds float, ptr addrspace(1) %outBuf, i64 %i64
+  store float %r, ptr addrspace(1) %pOut, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @cs_mul2, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint"}
+)IR";
+
+  std::vector<uint8_t>       CsBc;
+  AcAdreno::AcCompiledShader CsCompiled;
+  AcAdreno::AcCompileOptions Opts;
+  std::string                Err;
+  if (!AssembleIr (kCsIr, CsBc) ||
+      !Compiler.CompileAirBitcode (CsBc.data (), CsBc.size (), "cs_mul2", nullptr, Opts, &CsCompiled, &Err)) {
+    fprintf (stderr, "FAIL: compile cs_mul2: %s\n", Err.c_str ());
+    return 1;
+  }
+
+  AcAdreno::AcPm4Stream           CsPm4;
+  AcAdreno::AcComputeDispatchDesc CsDesc;
+  CsDesc.GridGroups[0] = 16u;
+  CsDesc.Buffers       = {{0u, 0x100000000ULL}, {1u, 0x100010000ULL}};
+  CsDesc.ScratchTsIova = PoolBuf.GpuIova;
+  if (!AcAdreno::EmitComputeDispatch (CsPm4, Pool, CsCompiled, CsDesc, &Err)) {
+    fprintf (stderr, "FAIL: EmitComputeDispatch: %s\n", Err.c_str ());
+    return 1;
+  }
+
+  uint32_t N4 = 0, N7 = 0;
+  if (!ValidatePm4Stream (CsPm4.Data (), CsPm4.Count (), &N4, &N7)) {
+    return 1;
+  }
+  printf ("PASS: Compute PM4 validated (%u dwords: %u PKT4, %u PKT7)\n", CsPm4.Count (), N4, N7);
+
+  // 2. Compile VS + FS (with embedded constexpr sampler) and emit SYSMEM 3D Render Pass PM4.
+  static const char kVsIr[] = R"IR(
+define <{ <4 x float>, <2 x float> }> @tri_vs(ptr addrspace(2) %verts, i32 %vid) {
+  %i64 = zext i32 %vid to i64
+  %p = getelementptr inbounds <4 x float>, ptr addrspace(2) %verts, i64 %i64
+  %v = load <4 x float>, ptr addrspace(2) %p, align 16
+  %x = extractelement <4 x float> %v, i32 0
+  %y = extractelement <4 x float> %v, i32 1
+  %u = extractelement <4 x float> %v, i32 2
+  %w = extractelement <4 x float> %v, i32 3
+  %pos0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  %pos1 = insertelement <4 x float> %pos0, float %y, i32 1
+  %uv0 = insertelement <2 x float> undef, float %u, i32 0
+  %uv1 = insertelement <2 x float> %uv0, float %w, i32 1
+  %r0 = insertvalue <{ <4 x float>, <2 x float> }> undef, <4 x float> %pos1, 0
+  %r1 = insertvalue <{ <4 x float>, <2 x float> }> %r0, <2 x float> %uv1, 1
+  ret <{ <4 x float>, <2 x float> }> %r1
+}
+!air.vertex = !{!0}
+!0 = !{ptr @tri_vs, !1, !4}
+!1 = !{!2, !3}
+!2 = !{!"air.position"}
+!3 = !{!"air.vertex_output", !"user(texcoord)"}
+!4 = !{!5, !6}
+!5 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2}
+!6 = !{i32 1, !"air.vertex_id"}
+)IR";
+
+  static const char kFsIr[] = R"IR(
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+define <4 x float> @tri_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %tex) {
+  %s = call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv, i1 false, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %c = extractvalue { <4 x float>, i8 } %s, 0
+  ret <4 x float> %c
+}
+!air.fragment = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @tri_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0}
+!3 = !{!4, !5, !7}
+!4 = !{i32 0, !"air.position", !"air.arg_unused"}
+!5 = !{i32 1, !"air.fragment_input", !"user(texcoord)", !"air.perspective"}
+!7 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample"}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+)IR";
+
+  std::vector<uint8_t>       VsBc, FsBc;
+  AcAdreno::AcCompiledShader VsCompiled, FsCompiled;
+  if (!AssembleIr (kVsIr, VsBc) || !AssembleIr (kFsIr, FsBc) ||
+      !Compiler.CompileAirBitcode (VsBc.data (), VsBc.size (), "tri_vs", nullptr, Opts, &VsCompiled, &Err) ||
+      !Compiler.CompileAirBitcode (FsBc.data (), FsBc.size (), "tri_fs", nullptr, Opts, &FsCompiled, &Err)) {
+    fprintf (stderr, "FAIL: compile tri VS/FS: %s\n", Err.c_str ());
+    return 1;
+  }
+
+  AcAdreno::AcPm4Stream      RpPm4;
+  AcAdreno::AcRenderPassDesc Rp;
+  Rp.ColorGpuIova  = 0x100100000ULL;
+  Rp.Width         = 64u;
+  Rp.Height        = 64u;
+  Rp.BytesPerRow   = 256u;
+  Rp.ColorFormat   = AcAdreno::AcPixelFormat::BGRA8Unorm;
+  Rp.ClearColor    = true;
+  Rp.ClearRgba[2]  = 1.0f;
+  Rp.ScratchTsIova = PoolBuf.GpuIova + 64ULL;
+
+  AcAdreno::AcDrawDesc Draw;
+  Draw.VertexShader   = &VsCompiled;
+  Draw.FragmentShader = &FsCompiled;
+  Draw.VertexCount    = 6u;
+  Draw.VsBuffers      = {{0u, 0x100200000ULL}};
+  Draw.FsTextures     = {{0u, 0x100300000ULL, 64u, 64u, 256u, AcAdreno::AcPixelFormat::BGRA8Unorm}};
+  Rp.Draws.push_back (Draw);
+
+  if (!AcAdreno::EmitSysmemRenderPass (RpPm4, Pool, Rp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass: %s\n", Err.c_str ());
+    return 1;
+  }
+  if (!ValidatePm4Stream (RpPm4.Data (), RpPm4.Count (), &N4, &N7)) {
+    return 1;
+  }
+  printf ("PASS: SYSMEM 3D RenderPass PM4 validated (%u dwords: %u PKT4, %u PKT7)\n", RpPm4.Count (), N4, N7);
+
+  // Verify SubmitIB mock path.
+  AcAdreno::AcPoolSlice IbSlice;
+  uint64_t              Fence = 0;
+  if (!RpPm4.UploadToPool (Pool, &IbSlice) || !Kmd.SubmitIB (IbSlice.GpuIova, RpPm4.Count (), true, &Fence) ||
+      (Fence == 0u)) {
+    fprintf (stderr, "FAIL: UploadToPool / SubmitIB failed\n");
+    return 1;
+  }
+
+  Kmd.FreeBuffer (PoolBuf);
+  Kmd.Close ();
+  return 0;
+}
