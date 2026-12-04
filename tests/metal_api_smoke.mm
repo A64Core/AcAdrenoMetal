@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <vector>
 
 #include "smoke_metallib_data.h"
@@ -104,11 +105,11 @@ Test2ComputeAndLibrary (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibr
 
   const float Params[2] = {2.0f, 5.0f};
 
-  __block std::atomic<int> CompletedFired{0};
-  id<MTLCommandBuffer>     Cb = [Queue commandBuffer];
+  auto                 CompletedFired = std::make_shared<std::atomic<int>> (0);
+  id<MTLCommandBuffer> Cb             = [Queue commandBuffer];
   [Cb addCompletedHandler:^(id<MTLCommandBuffer> Buf) {
     (void)Buf;
-    CompletedFired.fetch_add (1);
+    CompletedFired->fetch_add (1);
   }];
 
   id<MTLComputeCommandEncoder> Enc = [Cb computeCommandEncoder];
@@ -122,9 +123,9 @@ Test2ComputeAndLibrary (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibr
   [Cb commit];
   [Cb waitUntilCompleted];
 
-  if ((Cb.status != MTLCommandBufferStatusCompleted) || (CompletedFired.load () != 1)) {
+  if ((Cb.status != MTLCommandBufferStatusCompleted) || (CompletedFired->load () != 1)) {
     fprintf (stderr, "[2/6 Compute + MTLLibrary] FAIL: status=%ld handler=%d\n", static_cast<long> (Cb.status),
-             CompletedFired.load ());
+             CompletedFired->load ());
     return false;
   }
 
@@ -442,10 +443,10 @@ Test6BlitAndStress (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibrary>
   PipeDesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
   id<MTLRenderPipelineState> Pso           = [Dev newRenderPipelineStateWithDescriptor:PipeDesc error:nil];
 
-  constexpr int kFrames = 60;
-  __block std::atomic<int> ScheduledCount{0};
-  __block std::atomic<int> CompletedCount{0};
-  id<MTLCommandBuffer>     LastCb = nil;
+  constexpr int        kFrames        = 60;
+  auto                 ScheduledCount = std::make_shared<std::atomic<int>> (0);
+  auto                 CompletedCount = std::make_shared<std::atomic<int>> (0);
+  id<MTLCommandBuffer> LastCb         = nil;
 
   for (int f = 0; f < kFrames; ++f) {
     MTLRenderPassDescriptor *RpDesc        = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -457,11 +458,11 @@ Test6BlitAndStress (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibrary>
     id<MTLCommandBuffer> Cb = [Queue commandBuffer];
     [Cb addScheduledHandler:^(id<MTLCommandBuffer> B) {
       (void)B;
-      ScheduledCount.fetch_add (1);
+      ScheduledCount->fetch_add (1);
     }];
     [Cb addCompletedHandler:^(id<MTLCommandBuffer> B) {
       (void)B;
-      CompletedCount.fetch_add (1);
+      CompletedCount->fetch_add (1);
     }];
     id<MTLRenderCommandEncoder> Enc = [Cb renderCommandEncoderWithDescriptor:RpDesc];
     [Enc setRenderPipelineState:Pso];
@@ -475,14 +476,14 @@ Test6BlitAndStress (id<MTLDevice> Dev, id<MTLCommandQueue> Queue, id<MTLLibrary>
   if (LastCb != nil) {
     [LastCb waitUntilCompleted];
   }
-  if ((ScheduledCount.load () != kFrames) || (CompletedCount.load () != kFrames)) {
-    fprintf (stderr, "[6/6 Blit + Stress] FAIL: scheduled=%d completed=%d expected=%d\n", ScheduledCount.load (),
-             CompletedCount.load (), kFrames);
+  if ((ScheduledCount->load () != kFrames) || (CompletedCount->load () != kFrames)) {
+    fprintf (stderr, "[6/6 Blit + Stress] FAIL: scheduled=%d completed=%d expected=%d\n", ScheduledCount->load (),
+             CompletedCount->load (), kFrames);
     return false;
   }
 
   printf ("[6/6 Blit + Stress] PASS (fill/copy/A2D-tex ok, %d/%d frames scheduled & completed)\n",
-          CompletedCount.load (), kFrames);
+          CompletedCount->load (), kFrames);
   return true;
 }
 
