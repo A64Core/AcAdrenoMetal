@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install LLVM 23 and build dependencies
+        run: |
+          brew install llvm ninja
+          python3 -m pip install --break-system-packages mako pyyaml
+
+      - name: Configure and build AcAdrenoMetal
+        run: |
+          LLVM_PREFIX="$(brew --prefix llvm)"
+          SDK_PATH="$(xcrun --show-sdk-path)"
+          "${LLVM_PREFIX}/bin/clang++" --version
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER="${LLVM_PREFIX}/bin/clang" \
+            -DCMAKE_CXX_COMPILER="${LLVM_PREFIX}/bin/clang++" \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_SYSROOT="${SDK_PATH}" \
+            -DLLVM_DIR="${LLVM_PREFIX}/lib/cmake/llvm"
+          ninja -C build
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Stage macOS artifact
+        run: |
+          file build/adreno_hw_smoke
+          otool -L build/adreno_hw_smoke
+          mkdir -p dist
+          cp build/adreno_hw_smoke dist/
+          (cd dist && shasum -a 256 adreno_hw_smoke > SHA256SUMS)
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AcAdrenoMetal
+          path: dist
+          retention-days: 30
+
+  unit-test:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install LLVM 23 and build dependencies
+        run: |
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm-23.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            python3-mako \
+            python3-yaml \
+            clang-23 \
+            llvm-23-dev
+
+      - name: Configure and build
+        run: |
+          /usr/lib/llvm-23/bin/clang++ --version
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_C_COMPILER=/usr/lib/llvm-23/bin/clang \
+            -DCMAKE_CXX_COMPILER=/usr/lib/llvm-23/bin/clang++ \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm
+          ninja -C build
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+  format:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install clang-format 23
+        run: |
+          pipx install 'clang-format>=23,<24'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check code formatting
+        run: |
+          clang-format --version
+          find include src tests -type f \( -name '*.h' -o -name '*.cpp' -o -name '*.mm' \) -print0 \
+            | xargs -0 clang-format --dry-run --Werror
