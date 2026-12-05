@@ -111,6 +111,7 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 - (uint64_t)nextEncoderUniqueID;
 - (void)accountAllocatedBytes:(int64_t)delta;
 - (void)logMessage:(const char *)message;
+- (void)logGapOnce:(const char *)key detail:(const char *)detail;
 - (void)logFirstSubmitOnce;
 
 - (bool)compileFunction:(id<MTLFunction>)fn

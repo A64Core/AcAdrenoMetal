@@ -322,6 +322,7 @@ MtlCullToAc (MTLCullMode Mode)
 - (void)setStageInRegion:(MTLRegion)region
 {
   (void)region;
+  [_cmdBuf.adrenoDevice logGapOnce:"compute.stageInRegion" detail:""];
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
@@ -365,12 +366,14 @@ MtlCullToAc (MTLCullMode Mode)
   std::string           Err;
   if (!AcAdreno::EmitComputeDispatch (Pm4, PoolEntry->Pool, *_pipeline.compiledShader, Desc, &Err)) {
     NSLog (@"AcAdrenoMetalComputeCommandEncoder: EmitComputeDispatch failed: %s", Err.c_str ());
+    [_cmdBuf.adrenoDevice logGapOnce:"compute.emitFail" detail:Err.c_str ()];
     return;
   }
 
   AcAdreno::AcPoolSlice Ib;
   if (!Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
     NSLog (@"AcAdrenoMetalComputeCommandEncoder: UploadToPool OOM");
+    [_cmdBuf.adrenoDevice logGapOnce:"compute.poolOom" detail:""];
     return;
   }
 
@@ -383,11 +386,20 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
-  NSUInteger Lx     = std::max<NSUInteger> (threadsPerThreadgroup.width, 1u);
-  NSUInteger Ly     = std::max<NSUInteger> (threadsPerThreadgroup.height, 1u);
-  NSUInteger Lz     = std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u);
-  MTLSize    Groups = MTLSizeMake ((threadsPerGrid.width + Lx - 1u) / Lx, (threadsPerGrid.height + Ly - 1u) / Ly,
-                                   (threadsPerGrid.depth + Lz - 1u) / Lz);
+  NSUInteger Lx = std::max<NSUInteger> (threadsPerThreadgroup.width, 1u);
+  NSUInteger Ly = std::max<NSUInteger> (threadsPerThreadgroup.height, 1u);
+  NSUInteger Lz = std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u);
+  if (((threadsPerGrid.width % Lx) != 0u) || ((threadsPerGrid.height % Ly) != 0u) ||
+      ((threadsPerGrid.depth % Lz) != 0u)) {
+    char Detail[64];
+    std::snprintf (
+      Detail, sizeof (Detail), "grid=%lux%lux%lu tg=%lux%lux%lu", static_cast<unsigned long> (threadsPerGrid.width),
+      static_cast<unsigned long> (threadsPerGrid.height), static_cast<unsigned long> (threadsPerGrid.depth),
+      static_cast<unsigned long> (Lx), static_cast<unsigned long> (Ly), static_cast<unsigned long> (Lz));
+    [_cmdBuf.adrenoDevice logGapOnce:"compute.nonMultGrid" detail:Detail];
+  }
+  MTLSize Groups = MTLSizeMake ((threadsPerGrid.width + Lx - 1u) / Lx, (threadsPerGrid.height + Ly - 1u) / Ly,
+                                (threadsPerGrid.depth + Lz - 1u) / Lz);
   [self dispatchThreadgroups:Groups threadsPerThreadgroup:MTLSizeMake (Lx, Ly, Lz)];
 }
 
@@ -398,6 +410,7 @@ MtlCullToAc (MTLCullMode Mode)
   (void)indirectBuffer;
   (void)indirectBufferOffset;
   (void)threadsPerThreadgroup;
+  [_cmdBuf.adrenoDevice logGapOnce:"compute.indirectDispatch" detail:""];
 }
 
 - (void)updateFence:(id<MTLFence>)fence
@@ -541,6 +554,14 @@ MtlCullToAc (MTLCullMode Mode)
       [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
     }
     _hasAttachment = YES;
+    if (Att.level > 0u) {
+      char Detail[48];
+      std::snprintf (Detail, sizeof (Detail), "rt=%u level=%lu", rt, static_cast<unsigned long> (Att.level));
+      [_cmdBuf.adrenoDevice logGapOnce:"rp.colorMip" detail:Detail];
+    }
+    if (Att.resolveTexture != nil) {
+      [_cmdBuf.adrenoDevice logGapOnce:"rp.resolveTex" detail:""];
+    }
 
     uint64_t SliceOff = static_cast<uint64_t> (Att.slice + Att.depthPlane) * Tex.bytesPerImage;
     if (rt == 0u) {
@@ -581,7 +602,10 @@ MtlCullToAc (MTLCullMode Mode)
     if (DTex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:DTex.kmdHandle size:DTex.backingSize modified:YES];
     }
-    _hasAttachment             = YES;
+    _hasAttachment = YES;
+    if (DepthAtt.level > 0u) {
+      [_cmdBuf.adrenoDevice logGapOnce:"rp.depthMip" detail:""];
+    }
     uint64_t DepthSliceOff     = static_cast<uint64_t> (DepthAtt.slice + DepthAtt.depthPlane) * DTex.bytesPerImage;
     _passDesc.DepthGpuIova     = DTex.gpuIova + DepthSliceOff;
     _passDesc.DepthBytesPerRow = DTex.bytesPerRow;
@@ -614,6 +638,12 @@ MtlCullToAc (MTLCullMode Mode)
       _passDesc.Width  = static_cast<uint32_t> (STex.width);
       _passDesc.Height = static_cast<uint32_t> (STex.height);
     }
+  }
+  if (descriptor.renderTargetArrayLength > 1u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "layers=%lu",
+                   static_cast<unsigned long> (descriptor.renderTargetArrayLength));
+    [_cmdBuf.adrenoDevice logGapOnce:"rp.layered" detail:Detail];
   }
   return self;
 }
@@ -648,6 +678,9 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count
 {
+  if (count > 1u) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.multiViewport" detail:""];
+  }
   if ((viewports != nullptr) && (count > 0u)) {
     [self setViewport:viewports[0]];
   }
@@ -661,6 +694,9 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)setScissorRects:(const MTLScissorRect *)scissorRects count:(NSUInteger)count
 {
+  if (count > 1u) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.multiScissor" detail:""];
+  }
   if ((scissorRects != nullptr) && (count > 0u)) {
     [self setScissorRect:scissorRects[0]];
   }
@@ -678,19 +714,23 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)setTriangleFillMode:(MTLTriangleFillMode)fillMode
 {
-  (void)fillMode;
+  if (fillMode != MTLTriangleFillModeFill) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.wireframe" detail:""];
+  }
 }
 
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
 {
-  (void)depthBias;
-  (void)slopeScale;
-  (void)clamp;
+  if ((depthBias != 0.0f) || (slopeScale != 0.0f) || (clamp != 0.0f)) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.depthBias" detail:""];
+  }
 }
 
 - (void)setDepthClipMode:(MTLDepthClipMode)depthClipMode
 {
-  (void)depthClipMode;
+  if (depthClipMode != MTLDepthClipModeClip) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.depthClamp" detail:""];
+  }
 }
 
 - (void)setBlendColorRed:(float)red green:(float)green blue:(float)blue alpha:(float)alpha
@@ -715,8 +755,10 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset
 {
-  (void)mode;
   (void)offset;
+  if (mode != MTLVisibilityResultModeDisabled) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.visResult" detail:""];
+  }
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
@@ -1274,7 +1316,9 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)setColorAttachmentMap:(id)mapping
 {
-  (void)mapping;
+  if (mapping != nil) {
+    [_cmdBuf.adrenoDevice logGapOnce:"render.colorAttMap" detail:""];
+  }
 }
 
 - (void)invalidateCompressedTexture:(id<MTLTexture>)texture
@@ -1315,6 +1359,7 @@ MtlCullToAc (MTLCullMode Mode)
         }
       } else {
         NSLog (@"AcAdrenoMetalRenderCommandEncoder: EmitSysmemRenderPass failed: %s", Err.c_str ());
+        [_cmdBuf.adrenoDevice logGapOnce:"render.emitFail" detail:Err.c_str ()];
       }
     }
   }
@@ -1457,8 +1502,12 @@ MtlCullToAc (MTLCullMode Mode)
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  (void)sourceLevel;
-  (void)destinationLevel;
+  if ((sourceLevel > 0u) || (destinationLevel > 0u)) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "src=%lu dst=%lu", static_cast<unsigned long> (sourceLevel),
+                   static_cast<unsigned long> (destinationLevel));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyTexMip" detail:Detail];
+  }
   if ((sourceTexture == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1607,7 +1656,11 @@ MtlCullToAc (MTLCullMode Mode)
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  (void)destinationLevel;
+  if (destinationLevel > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "dst=%lu", static_cast<unsigned long> (destinationLevel));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyBufToTexMip" detail:Detail];
+  }
   if ((sourceBuffer == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1666,7 +1719,11 @@ MtlCullToAc (MTLCullMode Mode)
      destinationOrigin:(MTLOrigin)destinationOrigin
                options:(MTLBlitOption)options
 {
-  (void)options;
+  if (options != MTLBlitOptionNone) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "opts=0x%lx", static_cast<unsigned long> (options));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.bufToTexOpts" detail:Detail];
+  }
   [self copyFromBuffer:sourceBuffer
            sourceOffset:sourceOffset
       sourceBytesPerRow:sourceBytesPerRow
@@ -1688,7 +1745,11 @@ MtlCullToAc (MTLCullMode Mode)
     destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
   destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
-  (void)sourceLevel;
+  if (sourceLevel > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "src=%lu", static_cast<unsigned long> (sourceLevel));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyTexToBufMip" detail:Detail];
+  }
   if ((sourceTexture == nil) || (destinationBuffer == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1747,7 +1808,11 @@ MtlCullToAc (MTLCullMode Mode)
   destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
                    options:(MTLBlitOption)options
 {
-  (void)options;
+  if (options != MTLBlitOptionNone) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "opts=0x%lx", static_cast<unsigned long> (options));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.texToBufOpts" detail:Detail];
+  }
   [self copyFromTexture:sourceTexture
                  sourceSlice:sourceSlice
                  sourceLevel:sourceLevel
@@ -1865,7 +1930,12 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
-  (void)texture;
+  char Detail[64];
+  std::snprintf (Detail, sizeof (Detail), "%lux%lu mips=%lu",
+                 static_cast<unsigned long> ((texture != nil) ? texture.width : 0u),
+                 static_cast<unsigned long> ((texture != nil) ? texture.height : 0u),
+                 static_cast<unsigned long> ((texture != nil) ? texture.mipmapLevelCount : 0u));
+  [_cmdBuf.adrenoDevice logGapOnce:"blit.genMipmaps" detail:Detail];
 }
 
 - (void)updateFence:(id<MTLFence>)fence

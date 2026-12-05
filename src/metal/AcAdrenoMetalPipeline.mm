@@ -235,8 +235,36 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
       Desc.AlphaDst  = AcAdreno::AcBlendFactorFromMtl (Att.destinationAlphaBlendFactor);
       Desc.AlphaOp   = AcAdreno::AcBlendOpFromMtl (Att.alphaBlendOperation);
       Desc.WriteMask = AcColorWriteMaskFromMtl (Att.writeMask);
+      if (Desc.Enable) {
+        auto IsSrc1 = [] (MTLBlendFactor F) {
+          return (F == MTLBlendFactorSource1Color) || (F == MTLBlendFactorOneMinusSource1Color) ||
+                 (F == MTLBlendFactorSource1Alpha) || (F == MTLBlendFactorOneMinusSource1Alpha);
+        };
+        if (IsSrc1 (Att.sourceRGBBlendFactor) || IsSrc1 (Att.destinationRGBBlendFactor) ||
+            IsSrc1 (Att.sourceAlphaBlendFactor) || IsSrc1 (Att.destinationAlphaBlendFactor)) {
+          [device logGapOnce:"pso.dualSrcBlend" detail:""];
+        }
+      }
     }
     _blendAttachments[rt] = Desc;
+  }
+
+  for (uint32_t rt = 4u; rt < 8u; ++rt) {
+    MTLRenderPipelineColorAttachmentDescriptor *Att = descriptor.colorAttachments[rt];
+    if ((Att != nil) && (Att.pixelFormat != MTLPixelFormatInvalid)) {
+      char Detail[32];
+      std::snprintf (Detail, sizeof (Detail), "rt=%u", rt);
+      [device logGapOnce:"pso.mrtGt4" detail:Detail];
+      break;
+    }
+  }
+  if (descriptor.rasterSampleCount > 1u) {
+    char Detail[32];
+    std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (descriptor.rasterSampleCount));
+    [device logGapOnce:"pso.msaa" detail:Detail];
+  }
+  if (descriptor.alphaToCoverageEnabled || descriptor.alphaToOneEnabled) {
+    [device logGapOnce:"pso.alphaToCov" detail:""];
   }
 
   MTLRenderPipelineColorAttachmentDescriptor *Att0 = descriptor.colorAttachments[0];
@@ -257,10 +285,20 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
           A.Offset      = static_cast<uint32_t> (Attr.offset);
           A.Format      = Fmt;
           _vertexAttrs.push_back (A);
+        } else {
+          char Key[32];
+          std::snprintf (Key, sizeof (Key), "pso.vertFmt.%lu", static_cast<unsigned long> (Attr.format));
+          [device logGapOnce:Key detail:""];
         }
       }
       MTLVertexBufferLayoutDescriptor *Layout = Vd.layouts[i];
       if ((Layout != nil) && (Layout.stride > 0u)) {
+        if ((Layout.stepFunction != MTLVertexStepFunctionPerVertex) &&
+            (Layout.stepFunction != MTLVertexStepFunctionPerInstance)) {
+          char Key[32];
+          std::snprintf (Key, sizeof (Key), "pso.stepFn.%lu", static_cast<unsigned long> (Layout.stepFunction));
+          [device logGapOnce:Key detail:""];
+        }
         AcAdreno::AcVertexLayoutDesc L;
         L.BufferIndex = i;
         L.Stride      = static_cast<uint32_t> (Layout.stride);

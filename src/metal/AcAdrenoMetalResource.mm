@@ -433,6 +433,35 @@
   _swizzle            = descriptor.swizzle;
   _protectionOptions  = 0u;
   _responsibleProcess = 0;
+  if (_mipmapLevelCount > 1u) {
+    char Detail[64];
+    std::snprintf (Detail, sizeof (Detail), "mips=%lu %lux%lu fmt=%lu", static_cast<unsigned long> (_mipmapLevelCount),
+                   static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
+                   static_cast<unsigned long> (_pixelFormat));
+    [_device logGapOnce:"tex.mipmap" detail:Detail];
+  }
+  if (_sampleCount > 1u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (_sampleCount));
+    [_device logGapOnce:"tex.msaa" detail:Detail];
+  }
+  if (_textureType != MTLTextureType2D) {
+    char Key[32];
+    char Detail[64];
+    std::snprintf (Key, sizeof (Key), "tex.type.%lu", static_cast<unsigned long> (_textureType));
+    std::snprintf (Detail, sizeof (Detail), "%lux%lux%lu arr=%lu", static_cast<unsigned long> (_width),
+                   static_cast<unsigned long> (_height), static_cast<unsigned long> (_depth),
+                   static_cast<unsigned long> (_arrayLength));
+    [_device logGapOnce:Key detail:Detail];
+  }
+  if ((_swizzle.red != MTLTextureSwizzleRed) || (_swizzle.green != MTLTextureSwizzleGreen) ||
+      (_swizzle.blue != MTLTextureSwizzleBlue) || (_swizzle.alpha != MTLTextureSwizzleAlpha)) {
+    char Detail[64];
+    std::snprintf (Detail, sizeof (Detail), "rgba=%u,%u,%u,%u", static_cast<unsigned> (_swizzle.red),
+                   static_cast<unsigned> (_swizzle.green), static_cast<unsigned> (_swizzle.blue),
+                   static_cast<unsigned> (_swizzle.alpha));
+    [_device logGapOnce:"tex.swizzle" detail:Detail];
+  }
   if ([descriptor respondsToSelector:@selector (protectionOptions)]) {
     _protectionOptions =
       reinterpret_cast<NSUInteger (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (protectionOptions));
@@ -598,6 +627,24 @@
   _swizzle            = swizzle;
   _bytesPerRow        = parent.bytesPerRow;
   _bytesPerImage      = parent.bytesPerImage;
+  if (_parentRelativeLevel > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "baseMip=%lu", static_cast<unsigned long> (_parentRelativeLevel));
+    [_device logGapOnce:"texView.mipOffset" detail:Detail];
+  }
+  if (_parentRelativeSlice > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "baseSlice=%lu", static_cast<unsigned long> (_parentRelativeSlice));
+    [_device logGapOnce:"texView.sliceOffset" detail:Detail];
+  }
+  if ((_swizzle.red != MTLTextureSwizzleRed) || (_swizzle.green != MTLTextureSwizzleGreen) ||
+      (_swizzle.blue != MTLTextureSwizzleBlue) || (_swizzle.alpha != MTLTextureSwizzleAlpha)) {
+    char Detail[64];
+    std::snprintf (Detail, sizeof (Detail), "rgba=%u,%u,%u,%u", static_cast<unsigned> (_swizzle.red),
+                   static_cast<unsigned> (_swizzle.green), static_cast<unsigned> (_swizzle.blue),
+                   static_cast<unsigned> (_swizzle.alpha));
+    [_device logGapOnce:"texView.swizzle" detail:Detail];
+  }
   return self;
 }
 
@@ -902,9 +949,11 @@
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
-  (void)level;
-  (void)slice;
-  (void)bytesPerImage;
+  if (level > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "level=%lu", static_cast<unsigned long> (level));
+    [_device logGapOnce:"tex.replaceMip" detail:Detail];
+  }
   if (pixelBytes == nullptr) {
     return;
   }
@@ -965,9 +1014,11 @@
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice
 {
-  (void)bytesPerImage;
-  (void)level;
-  (void)slice;
+  if (level > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "level=%lu", static_cast<unsigned long> (level));
+    [_device logGapOnce:"tex.getBytesMip" detail:Detail];
+  }
   if (pixelBytes == nullptr) {
     return;
   }

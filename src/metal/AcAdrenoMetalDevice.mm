@@ -640,6 +640,8 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   std::mutex                                                                _kmdMutex;
   std::mutex                                                                _compilerMutex;
   std::mutex                                                                _poolMutex;
+  std::mutex                                                                _gapMutex;
+  std::unordered_set<std::string>                                           _loggedGaps;
   std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>                _freePools;
   std::unordered_map<uint64_t, std::shared_ptr<AcAdreno::AcCompiledShader>> _shaderCache;
   std::atomic<uint64_t>                                                     _encoderIdCounter;
@@ -778,6 +780,29 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   }
   std::lock_guard<std::mutex> KmdLock (_kmdMutex);
   _kmd.Log (message);
+}
+
+- (void)logGapOnce:(const char *)key detail:(const char *)detail
+{
+  if ((key == nullptr) || (key[0] == '\0')) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> Lock (_gapMutex);
+    if ((_loggedGaps.size () >= 256u) || !_loggedGaps.insert (key).second) {
+      return;
+    }
+  }
+  std::string Msg = "GAP: ";
+  Msg += key;
+  if ((detail != nullptr) && (detail[0] != '\0')) {
+    Msg += " ";
+    Msg += detail;
+  }
+  if (Msg.size () > 200u) {
+    Msg.resize (200u);
+  }
+  [self logMessage:Msg.c_str ()];
 }
 
 - (void)logFirstSubmitOnce
@@ -1415,7 +1440,11 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
                                      plane:(NSUInteger)plane
                                      slice:(NSUInteger)slice
 {
-  (void)slice;
+  if (slice > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "slice=%lu", static_cast<unsigned long> (slice));
+    [self logGapOnce:"device.iosurfaceSlice" detail:Detail];
+  }
   return [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 
@@ -1424,7 +1453,11 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
                                      plane:(NSUInteger)plane
                                      field:(NSUInteger)field
 {
-  (void)field;
+  if (field > 0u) {
+    char Detail[48];
+    std::snprintf (Detail, sizeof (Detail), "field=%lu", static_cast<unsigned long> (field));
+    [self logGapOnce:"device.iosurfaceField" detail:Detail];
+  }
   return [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 
@@ -1626,7 +1659,10 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
 {
-  (void)descriptor;
+  char Detail[64];
+  std::snprintf (Detail, sizeof (Detail), "size=%lu",
+                 static_cast<unsigned long> ((descriptor != nil) ? descriptor.size : 0u));
+  [self logGapOnce:"device.newHeap" detail:Detail];
   return nil;
 }
 
