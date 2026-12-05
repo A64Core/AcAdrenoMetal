@@ -1390,14 +1390,12 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^) (void *pointer, NSUInteger length))deallocator
 {
-  AcAdrenoMetalBuffer *Buf = [[AcAdrenoMetalBuffer alloc] initWithDevice:self
-                                                                  length:length
-                                                                 options:options
-                                                            initialBytes:pointer];
-  if ((Buf != nil) && (deallocator != nil)) {
-    deallocator (pointer, length);
-  }
-  return Buf;
+  return [[AcAdrenoMetalBuffer alloc] initWithDevice:self
+                                              length:length
+                                             options:options
+                                        initialBytes:pointer
+                                       noCopyPointer:pointer
+                                         deallocator:deallocator];
 }
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor

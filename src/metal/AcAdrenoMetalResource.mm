@@ -26,6 +26,8 @@
   MTLPurgeableState     _purgeableState;
   NSUInteger            _protectionOptions;
   int                   _responsibleProcess;
+  void                 *_noCopyPointer;
+  void (^_deallocator) (void *pointer, NSUInteger length);
 }
 
 + (void)load
@@ -38,6 +40,21 @@
                         length:(NSUInteger)length
                        options:(MTLResourceOptions)options
                   initialBytes:(const void *)bytes
+{
+  return [self initWithDevice:device
+                       length:length
+                      options:options
+                 initialBytes:bytes
+                noCopyPointer:nullptr
+                  deallocator:nil];
+}
+
+- (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
+                        length:(NSUInteger)length
+                       options:(MTLResourceOptions)options
+                  initialBytes:(const void *)bytes
+                 noCopyPointer:(void *)noCopyPointer
+                   deallocator:(void (^) (void *pointer, NSUInteger length))deallocator
 {
   if ((device == nil) || (length == 0u)) {
     return nil;
@@ -56,6 +73,8 @@
   _purgeableState     = MTLPurgeableStateNonVolatile;
   _protectionOptions  = 0u;
   _responsibleProcess = 0;
+  _noCopyPointer      = nullptr;
+  _deallocator        = nil;
 
   // Allocate write-combined/uncached backing for Private and WC Shared; flush coherently around GPU IBs.
   bool   Uncached  = (_storageMode == MTLStorageModePrivate) || (_cpuCacheMode == MTLCPUCacheModeWriteCombined);
@@ -75,6 +94,8 @@
       [_device kmd]->FlushCache (_gpuBuf.Handle, 0u, _gpuBuf.Size, false);
     }
   }
+  _noCopyPointer = noCopyPointer;
+  _deallocator   = [deallocator copy];
   return self;
 }
 
@@ -84,6 +105,10 @@
     [_device accountAllocatedBytes:-static_cast<int64_t> (_gpuBuf.Size)];
     std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
     [_device kmd]->FreeBuffer (_gpuBuf);
+  }
+  if (_deallocator != nil) {
+    _deallocator (_noCopyPointer, _length);
+    _deallocator = nil;
   }
 }
 

@@ -137,6 +137,12 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
                         length:(NSUInteger)length
                        options:(MTLResourceOptions)options
                   initialBytes:(const void *)bytes;
+- (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
+                        length:(NSUInteger)length
+                       options:(MTLResourceOptions)options
+                  initialBytes:(const void *)bytes
+                 noCopyPointer:(void *)noCopyPointer
+                   deallocator:(void (^) (void *pointer, NSUInteger length))deallocator;
 
 @end
 
