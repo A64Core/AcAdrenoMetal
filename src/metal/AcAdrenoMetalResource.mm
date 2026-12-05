@@ -21,6 +21,8 @@
   MTLCPUCacheMode       _cpuCacheMode;
   MTLHazardTrackingMode _hazardTrackingMode;
   MTLPurgeableState     _purgeableState;
+  NSUInteger            _protectionOptions;
+  int                   _responsibleProcess;
 }
 
 + (void)load
@@ -49,6 +51,8 @@
   _storageMode        = static_cast<MTLStorageMode> ((options >> 4) & 0xFu);
   _hazardTrackingMode = static_cast<MTLHazardTrackingMode> ((options >> 8) & 0x3u);
   _purgeableState     = MTLPurgeableStateNonVolatile;
+  _protectionOptions  = 0u;
+  _responsibleProcess = 0;
 
   // Allocate write-combined/uncached backing for Private and WC Shared; flush coherently around GPU IBs.
   bool   Uncached  = (_storageMode == MTLStorageModePrivate) || (_cpuCacheMode == MTLCPUCacheModeWriteCombined);
@@ -206,6 +210,96 @@
 {
 }
 
+- (NSUInteger)protectionOptions
+{
+  return _protectionOptions;
+}
+
+- (MTLResourceOptions)unfilteredResourceOptions
+{
+  return _resourceOptions;
+}
+
+- (BOOL)isPurgeable
+{
+  return (_purgeableState != MTLPurgeableStateNonVolatile);
+}
+
+- (BOOL)isComplete
+{
+  return YES;
+}
+
+- (BOOL)isWriteComplete
+{
+  return YES;
+}
+
+- (void)waitUntilComplete
+{
+}
+
+- (int)responsibleProcess
+{
+  return _responsibleProcess;
+}
+
+- (void)setResponsibleProcess:(int)pid
+{
+  _responsibleProcess = pid;
+}
+
+- (int)setOwnerWithIdentity:(uint32_t)identity
+{
+  (void)identity;
+  return 0;
+}
+
+- (uint64_t)allocationID
+{
+  return _gpuBuf.GpuIova;
+}
+
+- (uint64_t)resourceID
+{
+  return _gpuBuf.GpuIova;
+}
+
+- (uint64_t)virtualAddress
+{
+  return _gpuBuf.GpuIova;
+}
+
+- (NSUInteger)resourceSize
+{
+  return static_cast<NSUInteger> (_gpuBuf.Size);
+}
+
+- (IOSurfaceRef)iosurface
+{
+  return nullptr;
+}
+
+- (id<MTLTexture>)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+                                   bytesPerImage:(NSUInteger)bytesPerImage
+{
+  (void)bytesPerImage;
+  return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -240,6 +334,8 @@
   uint32_t                  _bytesPerRow;
   uint32_t                  _bytesPerImage;
   AcAdreno::AcTextureType   _adrenoTextureType;
+  NSUInteger                _protectionOptions;
+  int                       _responsibleProcess;
 }
 
 + (void)load
@@ -267,6 +363,12 @@
   _hazardTrackingMode = descriptor.hazardTrackingMode;
   _purgeableState     = MTLPurgeableStateNonVolatile;
   _swizzle            = descriptor.swizzle;
+  _protectionOptions  = 0u;
+  _responsibleProcess = 0;
+  if ([descriptor respondsToSelector:@selector (protectionOptions)]) {
+    _protectionOptions =
+      reinterpret_cast<NSUInteger (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (protectionOptions));
+  }
 }
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor
@@ -845,6 +947,145 @@
   return nil;
 }
 
+- (NSUInteger)protectionOptions
+{
+  return (_parentTexture != nil) ? [_parentTexture protectionOptions] : _protectionOptions;
+}
+
+- (MTLResourceOptions)unfilteredResourceOptions
+{
+  return _resourceOptions;
+}
+
+- (BOOL)isPurgeable
+{
+  return (_purgeableState != MTLPurgeableStateNonVolatile);
+}
+
+- (BOOL)isComplete
+{
+  return YES;
+}
+
+- (BOOL)isWriteComplete
+{
+  return YES;
+}
+
+- (void)waitUntilComplete
+{
+}
+
+- (int)responsibleProcess
+{
+  return _responsibleProcess;
+}
+
+- (void)setResponsibleProcess:(int)pid
+{
+  _responsibleProcess = pid;
+}
+
+- (int)setOwnerWithIdentity:(uint32_t)identity
+{
+  (void)identity;
+  return 0;
+}
+
+- (uint64_t)gpuAddress
+{
+  return self.gpuIova;
+}
+
+- (uint64_t)virtualAddress
+{
+  return self.gpuIova;
+}
+
+- (uint64_t)allocationID
+{
+  return self.gpuIova;
+}
+
+- (uint64_t)resourceID
+{
+  return self.gpuIova;
+}
+
+- (NSUInteger)resourceSize
+{
+  return static_cast<NSUInteger> (self.backingSize);
+}
+
+- (BOOL)isSparse
+{
+  return NO;
+}
+
+- (BOOL)isCompressed
+{
+  return NO;
+}
+
+- (BOOL)isDrawable
+{
+  return (self.iosurface != nullptr);
+}
+
+- (NSUInteger)rotation
+{
+  return 0u;
+}
+
+- (NSUInteger)numFaces
+{
+  return (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) ? 6u : 1u;
+}
+
+- (void)didModifyData
+{
+  if (self.isSharedCoherent && (self.kmdHandle != 0u)) {
+    std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+    [_device kmd]->FlushCache (self.kmdHandle, 0u, self.backingSize, false);
+  }
+}
+
+- (uint64_t)uniqueIdentifier
+{
+  return self.gpuIova;
+}
+
+- (uint32_t)swizzleKey
+{
+  return 0u;
+}
+
+- (BOOL)rootResourceIsSuballocatedBuffer
+{
+  return NO;
+}
+
+- (BOOL)allowGPUOptimizedContents
+{
+  return NO;
+}
+
+- (NSUInteger)compressionFeedback
+{
+  return 0u;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -957,6 +1198,17 @@
 - (id<MTLDevice>)device
 {
   return _device;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
 }
 
 @end

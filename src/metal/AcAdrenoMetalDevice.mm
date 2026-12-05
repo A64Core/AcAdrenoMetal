@@ -8,7 +8,9 @@
 #include <mach/mach_time.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <unordered_set>
 
 namespace AcAdreno {
 
@@ -426,6 +428,105 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
   return [NSError errorWithDomain:@"AcAdrenoMetalErrorDomain" code:Code userInfo:@{NSLocalizedDescriptionKey : Desc}];
 }
 
+namespace {
+
+const char *
+LookupProtocolMethodTypes (Protocol *Proto, SEL Sel, std::unordered_set<const void *> &Visited)
+{
+  if ((Proto == nil) || !Visited.insert ((__bridge const void *)Proto).second) {
+    return nullptr;
+  }
+  for (int Req = 1; Req >= 0; --Req) {
+    struct objc_method_description Desc = protocol_getMethodDescription (Proto, Sel, Req != 0, YES);
+    if ((Desc.name != nullptr) && (Desc.types != nullptr)) {
+      return Desc.types;
+    }
+  }
+  unsigned int                   Count  = 0;
+  Protocol *__unsafe_unretained *Nested = protocol_copyProtocolList (Proto, &Count);
+  const char                    *Found  = nullptr;
+  for (unsigned int i = 0; (i < Count) && (Found == nullptr); ++i) {
+    Found = LookupProtocolMethodTypes (Nested[i], Sel, Visited);
+  }
+  free (Nested);
+  return Found;
+}
+
+std::mutex                      gUnhandledLogMutex;
+std::unordered_set<std::string> gUnhandledSelectors;
+
+} // namespace
+
+NSMethodSignature *
+AcFallbackMethodSignature (Class Cls, SEL Sel)
+{
+  if (Sel == nullptr) {
+    return nil;
+  }
+
+  std::unordered_set<const void *> Visited;
+  for (Class Cur = Cls; Cur != Nil; Cur = class_getSuperclass (Cur)) {
+    unsigned int                   Count  = 0;
+    Protocol *__unsafe_unretained *Protos = class_copyProtocolList (Cur, &Count);
+    const char                    *Types  = nullptr;
+    for (unsigned int i = 0; (i < Count) && (Types == nullptr); ++i) {
+      Types = LookupProtocolMethodTypes (Protos[i], Sel, Visited);
+    }
+    free (Protos);
+    if (Types != nullptr) {
+      NSMethodSignature *Sig = [NSMethodSignature signatureWithObjCTypes:Types];
+      if (Sig != nil) {
+        return Sig;
+      }
+    }
+  }
+
+  const char *SelName = sel_getName (Sel);
+  std::string SigStr  = "q@:";
+  if (SelName != nullptr) {
+    for (const char *P = SelName; *P != '\0'; ++P) {
+      if (*P == ':') {
+        SigStr.push_back ('q');
+      }
+    }
+  }
+  return [NSMethodSignature signatureWithObjCTypes:SigStr.c_str ()];
+}
+
+void
+AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
+{
+  if (Inv == nil) {
+    return;
+  }
+
+  const char *ClsName = (Target != nil) ? object_getClassName (Target) : "nil";
+  const char *SelName = (Inv.selector != nullptr) ? sel_getName (Inv.selector) : "null";
+  std::string Key     = std::string (ClsName) + " " + SelName;
+
+  bool ShouldLog = false;
+  {
+    std::lock_guard<std::mutex> Lock (gUnhandledLogMutex);
+    ShouldLog = gUnhandledSelectors.insert (Key).second;
+  }
+  if (ShouldLog) {
+    std::string Msg = "UNHANDLED -[" + Key + "]";
+    if (Msg.size () > 200u) {
+      Msg.resize (200u);
+    }
+    if ([DeviceObj isKindOfClass:[AcAdrenoMetalDevice class]]) {
+      [static_cast<AcAdrenoMetalDevice *> (DeviceObj) logMessage:Msg.c_str ()];
+    }
+    NSLog (@"AcAdrenoMetal: %s", Msg.c_str ());
+  }
+
+  NSUInteger RetLen = Inv.methodSignature.methodReturnLength;
+  if (RetLen > 0u) {
+    std::vector<uint8_t> Zero (RetLen, 0u);
+    [Inv setReturnValue:Zero.data ()];
+  }
+}
+
 } // namespace AcAdreno
 
 @implementation AcAdrenoMetalDevice {
@@ -444,6 +545,10 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
   std::unordered_map<uint64_t, std::shared_ptr<AcAdreno::AcCompiledShader>> _shaderCache;
   std::atomic<uint64_t>                                                     _encoderIdCounter;
   std::atomic<int64_t>                                                      _allocatedBytes;
+  std::atomic<bool>                                                         _loggedFirstQueue;
+  std::atomic<bool>                                                         _loggedFirstRenderPso;
+  std::atomic<bool>                                                         _loggedFirstComputePso;
+  std::atomic<bool>                                                         _loggedFirstSubmit;
 }
 
 + (void)load
@@ -500,6 +605,11 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 
   _encoderIdCounter.store (1ULL);
   _allocatedBytes.store (0LL);
+  _loggedFirstQueue.store (false);
+  _loggedFirstRenderPso.store (false);
+  _loggedFirstComputePso.store (false);
+  _loggedFirstSubmit.store (false);
+  [self logMessage:"UMD init OK"];
   return self;
 }
 
@@ -560,6 +670,22 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 - (void)accountAllocatedBytes:(int64_t)delta
 {
   _allocatedBytes.fetch_add (delta, std::memory_order_relaxed);
+}
+
+- (void)logMessage:(const char *)message
+{
+  if ((message == nullptr) || (message[0] == '\0')) {
+    return;
+  }
+  std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+  _kmd.Log (message);
+}
+
+- (void)logFirstSubmitOnce
+{
+  if (!_loggedFirstSubmit.exchange (true, std::memory_order_relaxed)) {
+    [self logMessage:"UMD first GPU submit OK"];
+  }
 }
 
 - (std::unique_ptr<AcAdreno::AcCommandPoolEntry>)acquireCommandPool
@@ -703,6 +829,61 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 - (void)_setDeviceWrapper:(id)wrapper
 {
   _deviceWrapper = wrapper;
+}
+
+- (id)deviceWrapper
+{
+  return [self _deviceWrapper];
+}
+
+- (void)setRawDevice:(id)rawDevice
+{
+  (void)rawDevice;
+}
+
+- (BOOL)supportPriorityBand
+{
+  return YES;
+}
+
+- (NSUInteger)sharedMemorySize
+{
+  return 1024u * 1024u * 1024u;
+}
+
+- (uint64_t)sharedTimestamp
+{
+  return mach_continuous_time ();
+}
+
+- (NSUInteger)maxTextureWidth2D
+{
+  return 16384u;
+}
+
+- (NSUInteger)maxTextureHeight2D
+{
+  return 16384u;
+}
+
+- (NSUInteger)maxTextureWidth3D
+{
+  return 2048u;
+}
+
+- (NSUInteger)maxTextureHeight3D
+{
+  return 2048u;
+}
+
+- (NSUInteger)maxTextureDepth3D
+{
+  return 2048u;
+}
+
+- (NSUInteger)maxTextureDimensionCube
+{
+  return 16384u;
 }
 
 - (NSUInteger)featureProfile
@@ -980,6 +1161,9 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
 {
+  if (!_loggedFirstQueue.exchange (true, std::memory_order_relaxed)) {
+    [self logMessage:"UMD newCommandQueue"];
+  }
   MTLCommandQueueDescriptor *Desc = (descriptor != nil) ? descriptor : [[MTLCommandQueueDescriptor alloc] init];
   return [[AcAdrenoMetalCommandQueue alloc] initWithDevice:self descriptor:Desc];
 }
@@ -1030,6 +1214,15 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
   return [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
 }
 
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                                 iosurface:(IOSurfaceRef)iosurface
+                                     plane:(NSUInteger)plane
+                                     field:(NSUInteger)field
+{
+  (void)field;
+  return [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor
 {
   return [[AcAdrenoMetalSamplerState alloc] initWithDevice:self descriptor:descriptor];
@@ -1052,7 +1245,13 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error
 {
-  return [[AcAdrenoMetalRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+  id<MTLRenderPipelineState> Pso = [[AcAdrenoMetalRenderPipelineState alloc] initWithDevice:self
+                                                                                 descriptor:descriptor
+                                                                                      error:error];
+  if ((Pso != nil) && !_loggedFirstRenderPso.exchange (true, std::memory_order_relaxed)) {
+    [self logMessage:"UMD first renderPSO OK"];
+  }
+  return Pso;
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -1095,7 +1294,13 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
                                                                error:(NSError **)error
 {
-  return [[AcAdrenoMetalComputePipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+  id<MTLComputePipelineState> Pso = [[AcAdrenoMetalComputePipelineState alloc] initWithDevice:self
+                                                                                   descriptor:descriptor
+                                                                                        error:error];
+  if ((Pso != nil) && !_loggedFirstComputePso.exchange (true, std::memory_order_relaxed)) {
+    [self logMessage:"UMD first computePSO OK"];
+  }
+  return Pso;
 }
 
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
@@ -1157,6 +1362,17 @@ AcMakeMetalError (NSInteger Code, const std::string &Message)
   size_t          Size = std::max<size_t> (Row * std::max<NSUInteger> (desc.height, 1u), 64u);
   MTLSizeAndAlign Res  = {Size, 64u};
   return Res;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (self, self, anInvocation);
 }
 
 @end

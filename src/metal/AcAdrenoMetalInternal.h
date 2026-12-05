@@ -70,16 +70,18 @@ struct AcCommandOp {
   id              EventObj    = nil;
 };
 
-AcPixelFormat    AcPixelFormatFromMtl (MTLPixelFormat Fmt);
-bool             AcPixelFormatIsSupported (MTLPixelFormat Fmt);
-AcTextureType    AcTextureTypeFromMtl (MTLTextureType Type);
-AcCompareFunc    AcCompareFuncFromMtl (MTLCompareFunction Fn);
-AcStencilOp      AcStencilOpFromMtl (MTLStencilOperation Op);
-AcBlendFactor    AcBlendFactorFromMtl (MTLBlendFactor Factor);
-AcBlendOp        AcBlendOpFromMtl (MTLBlendOperation Op);
-AcVertexFormat   AcVertexFormatFromMtl (MTLVertexFormat Fmt);
-AcAirSamplerDesc AcSamplerDescFromMtl (MTLSamplerDescriptor *Desc);
-NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
+AcPixelFormat      AcPixelFormatFromMtl (MTLPixelFormat Fmt);
+bool               AcPixelFormatIsSupported (MTLPixelFormat Fmt);
+AcTextureType      AcTextureTypeFromMtl (MTLTextureType Type);
+AcCompareFunc      AcCompareFuncFromMtl (MTLCompareFunction Fn);
+AcStencilOp        AcStencilOpFromMtl (MTLStencilOperation Op);
+AcBlendFactor      AcBlendFactorFromMtl (MTLBlendFactor Factor);
+AcBlendOp          AcBlendOpFromMtl (MTLBlendOperation Op);
+AcVertexFormat     AcVertexFormatFromMtl (MTLVertexFormat Fmt);
+AcAirSamplerDesc   AcSamplerDescFromMtl (MTLSamplerDescriptor *Desc);
+NSError           *AcMakeMetalError (NSInteger Code, const std::string &Message);
+NSMethodSignature *AcFallbackMethodSignature (Class Cls, SEL Sel);
+void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv);
 
 } // namespace AcAdreno
 
@@ -106,6 +108,8 @@ NSError         *AcMakeMetalError (NSInteger Code, const std::string &Message);
 
 - (uint64_t)nextEncoderUniqueID;
 - (void)accountAllocatedBytes:(int64_t)delta;
+- (void)logMessage:(const char *)message;
+- (void)logFirstSubmitOnce;
 
 - (bool)compileFunction:(id<MTLFunction>)fn
                 options:(const AcAdreno::AcCompileOptions &)options

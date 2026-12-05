@@ -9,6 +9,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 // Private Metal.framework base classes and SPI declarations resolved dynamically from

@@ -119,6 +119,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
 @implementation AcAdrenoMetalCommandQueue {
   AcAdrenoMetalDevice *_device;
   dispatch_queue_t     _completionWorker;
+  dispatch_queue_t     _customCompletionQueue;
+  NSUInteger           _gpuPriority;
+  NSUInteger           _bgGpuPriority;
 }
 
 + (void)load
@@ -132,9 +135,61 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   if (self == nil) {
     return nil;
   }
-  _device           = device;
-  _completionWorker = dispatch_queue_create ("org.a64core.adreno.completion", DISPATCH_QUEUE_SERIAL);
+  _device                = device;
+  _completionWorker      = dispatch_queue_create ("org.a64core.adreno.completion", DISPATCH_QUEUE_SERIAL);
+  _customCompletionQueue = nil;
+  _gpuPriority           = 2u;
+  _bgGpuPriority         = 2u;
   return self;
+}
+
+- (void)setCompletionQueue:(dispatch_queue_t)queue
+{
+  _customCompletionQueue = queue;
+}
+
+- (dispatch_queue_t)completionQueue
+{
+  return (_customCompletionQueue != nil) ? _customCompletionQueue : _completionWorker;
+}
+
+- (BOOL)_setGPUPriority:(NSUInteger)priority backgroundPriority:(NSUInteger)bgPriority
+{
+  _gpuPriority   = priority;
+  _bgGpuPriority = bgPriority;
+  return YES;
+}
+
+- (BOOL)setGPUPriority:(NSUInteger)priority
+{
+  return [self _setGPUPriority:priority backgroundPriority:_bgGpuPriority];
+}
+
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(uint16_t)offset
+{
+  (void)offset;
+  return [self _setGPUPriority:priority backgroundPriority:_bgGpuPriority];
+}
+
+- (NSUInteger)getGPUPriority
+{
+  return _gpuPriority;
+}
+
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority
+{
+  return [self _setGPUPriority:_gpuPriority backgroundPriority:priority];
+}
+
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(uint16_t)offset
+{
+  (void)offset;
+  return [self _setGPUPriority:_gpuPriority backgroundPriority:priority];
+}
+
+- (NSUInteger)getBackgroundGPUPriority
+{
+  return _bgGpuPriority;
 }
 
 - (id<MTLDevice>)device
@@ -213,6 +268,7 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
             return false;
           }
           LastFence = Fence;
+          [_device logFirstSubmitOnce];
           return true;
         };
 
@@ -271,8 +327,15 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
           [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
         }
 
-        uint64_t EndTime = mach_absolute_time ();
-        [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:ExecErr];
+        uint64_t         EndTime = mach_absolute_time ();
+        dispatch_queue_t TargetQ = _customCompletionQueue;
+        if (TargetQ != nil) {
+          dispatch_async (TargetQ, ^{
+            [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:ExecErr];
+          });
+        } else {
+          [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:ExecErr];
+        }
       });
       continue;
     }
@@ -310,6 +373,7 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
         return false;
       }
       LastFence = Fence;
+      [_device logFirstSubmitOnce];
       return true;
     };
 
@@ -376,10 +440,28 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
         [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
       }
 
-      uint64_t EndTime = mach_absolute_time ();
-      [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:CompErr];
+      uint64_t         EndTime = mach_absolute_time ();
+      dispatch_queue_t TargetQ = _customCompletionQueue;
+      if (TargetQ != nil) {
+        dispatch_async (TargetQ, ^{
+          [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:CompErr];
+        });
+      } else {
+        [self commandBufferDidComplete:Cb startTime:StartTime completionTime:EndTime error:CompErr];
+      }
     });
   }
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
 }
 
 @end
@@ -394,6 +476,7 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   std::vector<AcAdreno::AcCommandOp>            _ops;
   std::vector<AcAdreno::AcTrackedBuffer>        _trackedBuffers;
   NSMutableArray                               *_retainedResources;
+  NSUInteger                                    _protectionOptions;
 }
 
 + (void)load
@@ -409,6 +492,7 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   }
   _device            = static_cast<AcAdrenoMetalDevice *> (queue.device);
   _retainedResources = [[NSMutableArray alloc] init];
+  _protectionOptions = 0u;
   return self;
 }
 
@@ -560,6 +644,43 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   Op.EventObj   = event;
   Op.EventValue = value;
   [self appendCommandOp:Op];
+}
+
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value timeout:(unsigned int)timeout
+{
+  (void)timeout;
+  [self encodeWaitForEvent:event value:value];
+}
+
+- (void)encodeConditionalAbortEvent:(id<MTLEvent>)event
+{
+  (void)event;
+}
+
+- (NSUInteger)protectionOptions
+{
+  return _protectionOptions;
+}
+
+- (void)setProtectionOptions:(NSUInteger)options
+{
+  _protectionOptions = options;
+}
+
+- (void)addPurgedHeap:(id<MTLHeap>)heap
+{
+  (void)heap;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
 }
 
 @end

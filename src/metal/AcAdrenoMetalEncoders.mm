@@ -392,6 +392,17 @@ MtlCullToAc (MTLCullMode Mode)
   [super endEncoding];
 }
 
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_cmdBuf.adrenoDevice, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -1121,6 +1132,17 @@ MtlCullToAc (MTLCullMode Mode)
   [super endEncoding];
 }
 
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_cmdBuf.adrenoDevice, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -1460,6 +1482,17 @@ MtlCullToAc (MTLCullMode Mode)
 - (void)endEncoding
 {
   [super endEncoding];
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_cmdBuf.adrenoDevice, self, anInvocation);
 }
 
 @end
