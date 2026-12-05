@@ -14,11 +14,13 @@ namespace {
 constexpr size_t kMaxBindSlots = 31u;
 
 struct BoundBufferSlot {
-  bool     Valid     = false;
-  uint64_t BaseIova  = 0ULL;
-  uint64_t GpuIova   = 0ULL;
-  uint32_t BaseSize  = 0u;
-  uint32_t SizeBytes = 0u;
+  bool     Valid         = false;
+  uint64_t BaseIova      = 0ULL;
+  uint64_t GpuIova       = 0ULL;
+  uint32_t BaseSize      = 0u;
+  uint32_t SizeBytes     = 0u;
+  bool     HasDynStride  = false;
+  uint32_t DynamicStride = 0u;
 };
 
 struct BoundTextureSlot {
@@ -206,8 +208,41 @@ MtlCullToAc (MTLCullMode Mode)
   uint64_t Iova = 0ULL;
   if ([_cmdBuf uploadTransientBytes:bytes length:length outGpuIova:&Iova]) {
     uint32_t Len32  = static_cast<uint32_t> (length);
-    _buffers[index] = {true, Iova, Iova, Len32, Len32};
+    _buffers[index] = {true, Iova, Iova, Len32, Len32, false, 0u};
   }
+}
+
+- (void)setBuffer:(id<MTLBuffer>)buffer
+           offset:(NSUInteger)offset
+  attributeStride:(NSUInteger)stride
+          atIndex:(NSUInteger)index
+{
+  (void)stride;
+  [self setBuffer:buffer offset:offset atIndex:index];
+}
+
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+           offsets:(const NSUInteger *)offsets
+  attributeStrides:(const NSUInteger *)strides
+         withRange:(NSRange)range
+{
+  (void)strides;
+  [self setBuffers:buffers offsets:offsets withRange:range];
+}
+
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+  (void)stride;
+  [self setBufferOffset:offset atIndex:index];
+}
+
+- (void)setBytes:(const void *)bytes
+           length:(NSUInteger)length
+  attributeStride:(NSUInteger)stride
+          atIndex:(NSUInteger)index
+{
+  (void)stride;
+  [self setBytes:bytes length:length atIndex:index];
 }
 
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
@@ -413,6 +448,23 @@ MtlCullToAc (MTLCullMode Mode)
   (void)count;
 }
 
+- (void)useResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
+}
+
+- (void)barrierAfterQueueStages:(NSUInteger)afterStages beforeStages:(NSUInteger)beforeStages
+{
+  (void)afterStages;
+  (void)beforeStages;
+}
+
 - (void)endEncoding
 {
   [super endEncoding];
@@ -490,8 +542,9 @@ MtlCullToAc (MTLCullMode Mode)
     }
     _hasAttachment = YES;
 
+    uint64_t SliceOff = static_cast<uint64_t> (Att.slice + Att.depthPlane) * Tex.bytesPerImage;
     if (rt == 0u) {
-      _passDesc.ColorGpuIova = Tex.gpuIova;
+      _passDesc.ColorGpuIova = Tex.gpuIova + SliceOff;
       _passDesc.Width        = static_cast<uint32_t> (Tex.width);
       _passDesc.Height       = static_cast<uint32_t> (Tex.height);
       _passDesc.BytesPerRow  = Tex.bytesPerRow;
@@ -503,7 +556,7 @@ MtlCullToAc (MTLCullMode Mode)
       _passDesc.ClearRgba[3] = static_cast<float> (Att.clearColor.alpha);
     } else {
       AcAdreno::AcColorAttachmentDesc Extra;
-      Extra.GpuIova      = Tex.gpuIova;
+      Extra.GpuIova      = Tex.gpuIova + SliceOff;
       Extra.Width        = static_cast<uint32_t> (Tex.width);
       Extra.Height       = static_cast<uint32_t> (Tex.height);
       Extra.BytesPerRow  = Tex.bytesPerRow;
@@ -529,7 +582,8 @@ MtlCullToAc (MTLCullMode Mode)
       [_cmdBuf trackBufferHandle:DTex.kmdHandle size:DTex.backingSize modified:YES];
     }
     _hasAttachment             = YES;
-    _passDesc.DepthGpuIova     = DTex.gpuIova;
+    uint64_t DepthSliceOff     = static_cast<uint64_t> (DepthAtt.slice + DepthAtt.depthPlane) * DTex.bytesPerImage;
+    _passDesc.DepthGpuIova     = DTex.gpuIova + DepthSliceOff;
     _passDesc.DepthBytesPerRow = DTex.bytesPerRow;
     _passDesc.DepthFormat      = DTex.adrenoFormat;
     _passDesc.ClearDepth       = (DepthAtt.loadAction == MTLLoadActionClear);
@@ -550,8 +604,10 @@ MtlCullToAc (MTLCullMode Mode)
     _hasAttachment            = YES;
     _passDesc.ClearStencil    = (StencilAtt.loadAction == MTLLoadActionClear);
     _passDesc.ClearStencilVal = static_cast<uint8_t> (StencilAtt.clearStencil & 0xFFu);
-    if (STex.gpuIova != _passDesc.DepthGpuIova) {
-      _passDesc.StencilGpuIova     = STex.gpuIova;
+    uint64_t StencilOff       = static_cast<uint64_t> (StencilAtt.slice + StencilAtt.depthPlane) * STex.bytesPerImage;
+    uint64_t StencilIova      = STex.gpuIova + StencilOff;
+    if (StencilIova != _passDesc.DepthGpuIova) {
+      _passDesc.StencilGpuIova     = StencilIova;
       _passDesc.StencilBytesPerRow = STex.bytesPerRow;
     }
     if (_passDesc.Width == 0u) {
@@ -708,7 +764,51 @@ MtlCullToAc (MTLCullMode Mode)
   uint64_t Iova = 0ULL;
   if ([_cmdBuf uploadTransientBytes:bytes length:length outGpuIova:&Iova]) {
     uint32_t Len32    = static_cast<uint32_t> (length);
-    _vsBuffers[index] = {true, Iova, Iova, Len32, Len32};
+    _vsBuffers[index] = {true, Iova, Iova, Len32, Len32, false, 0u};
+  }
+}
+
+- (void)setVertexBuffer:(id<MTLBuffer>)buffer
+                 offset:(NSUInteger)offset
+        attributeStride:(NSUInteger)stride
+                atIndex:(NSUInteger)index
+{
+  [self setVertexBuffer:buffer offset:offset atIndex:index];
+  if ((index < kMaxBindSlots) && _vsBuffers[index].Valid && (stride != NSUIntegerMax)) {
+    _vsBuffers[index].HasDynStride  = true;
+    _vsBuffers[index].DynamicStride = static_cast<uint32_t> (stride);
+  }
+}
+
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained *)buffers
+                 offsets:(const NSUInteger *)offsets
+        attributeStrides:(const NSUInteger *)strides
+               withRange:(NSRange)range
+{
+  for (NSUInteger i = 0; i < range.length; ++i) {
+    NSUInteger Stride = (strides != nullptr) ? strides[i] : NSUIntegerMax;
+    [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:Stride atIndex:(range.location + i)];
+  }
+}
+
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+  [self setVertexBufferOffset:offset atIndex:index];
+  if ((index < kMaxBindSlots) && _vsBuffers[index].Valid && (stride != NSUIntegerMax)) {
+    _vsBuffers[index].HasDynStride  = true;
+    _vsBuffers[index].DynamicStride = static_cast<uint32_t> (stride);
+  }
+}
+
+- (void)setVertexBytes:(const void *)bytes
+                length:(NSUInteger)length
+       attributeStride:(NSUInteger)stride
+               atIndex:(NSUInteger)index
+{
+  [self setVertexBytes:bytes length:length atIndex:index];
+  if ((index < kMaxBindSlots) && _vsBuffers[index].Valid && (stride != NSUIntegerMax)) {
+    _vsBuffers[index].HasDynStride  = true;
+    _vsBuffers[index].DynamicStride = static_cast<uint32_t> (stride);
   }
 }
 
@@ -910,6 +1010,26 @@ MtlCullToAc (MTLCullMode Mode)
   std::memcpy (Draw.BlendColor, _blendColor, sizeof (Draw.BlendColor));
   Draw.VertexAttrs   = _pipeline.vertexAttrs;
   Draw.VertexLayouts = _pipeline.vertexLayouts;
+  for (uint32_t i = 0; i < kMaxBindSlots; ++i) {
+    if (_vsBuffers[i].Valid && _vsBuffers[i].HasDynStride) {
+      bool Found = false;
+      for (auto &L : Draw.VertexLayouts) {
+        if (L.BufferIndex == i) {
+          L.Stride = _vsBuffers[i].DynamicStride;
+          Found    = true;
+          break;
+        }
+      }
+      if (!Found) {
+        AcAdreno::AcVertexLayoutDesc L;
+        L.BufferIndex = i;
+        L.Stride      = _vsBuffers[i].DynamicStride;
+        L.Instanced   = false;
+        L.StepRate    = 1u;
+        Draw.VertexLayouts.push_back (L);
+      }
+    }
+  }
   if (_depthStencil != nil) {
     Draw.DepthStencil = _depthStencil.depthStencilDesc;
   }
@@ -966,8 +1086,7 @@ MtlCullToAc (MTLCullMode Mode)
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance
 {
-  if ((_pipeline == nil) || !_pipeline.vertexShader || !_pipeline.fragmentShader || (vertexCount == 0u) ||
-      (instanceCount == 0u)) {
+  if ((_pipeline == nil) || !_pipeline.vertexShader || (vertexCount == 0u) || (instanceCount == 0u)) {
     return;
   }
   AcAdreno::AcDrawDesc Draw = [self buildCurrentDrawBase:primitiveType];
@@ -1006,8 +1125,8 @@ MtlCullToAc (MTLCullMode Mode)
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance
 {
-  if ((_pipeline == nil) || !_pipeline.vertexShader || !_pipeline.fragmentShader || (indexBuffer == nil) ||
-      (indexCount == 0u) || (instanceCount == 0u)) {
+  if ((_pipeline == nil) || !_pipeline.vertexShader || (indexBuffer == nil) || (indexCount == 0u) ||
+      (instanceCount == 0u)) {
     return;
   }
   AcAdrenoMetalBuffer *IdxBuf = static_cast<AcAdrenoMetalBuffer *> (indexBuffer);
@@ -1135,6 +1254,41 @@ MtlCullToAc (MTLCullMode Mode)
   }
 }
 
+- (void)useResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
+}
+
+- (void)barrierAfterQueueStages:(NSUInteger)afterStages beforeStages:(NSUInteger)beforeStages
+{
+  (void)afterStages;
+  (void)beforeStages;
+  _pendingBarrier = YES;
+}
+
+- (void)setColorAttachmentMap:(id)mapping
+{
+  (void)mapping;
+}
+
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture
+{
+  (void)texture;
+}
+
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+  (void)texture;
+  (void)slice;
+  (void)level;
+}
+
 - (void)endEncoding
 {
   bool AnyClear = _passDesc.ClearColor || _passDesc.ClearDepth || _passDesc.ClearStencil;
@@ -1237,6 +1391,28 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf appendCommandOp:Op];
 }
 
+- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range pattern4:(uint32_t)pattern4
+{
+  if ((buffer == nil) || (range.length == 0u)) {
+    return;
+  }
+  AcAdrenoMetalBuffer *Buf = static_cast<AcAdrenoMetalBuffer *> (buffer);
+  [_cmdBuf retainResource:Buf];
+  if (Buf.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Buf.kmdHandle size:Buf.gpuBuffer.Size modified:YES];
+  }
+
+  AcAdreno::AcCommandOp Op;
+  Op.Kind         = AcAdreno::AcCommandOpKind::HostFillBuffer4;
+  Op.DstHandle    = Buf.kmdHandle;
+  Op.DstCpuPtr    = Buf.gpuBuffer.CpuPtr;
+  Op.DstSize      = Buf.gpuBuffer.Size;
+  Op.DstOffset    = static_cast<uint64_t> (range.location);
+  Op.CopyBytes    = static_cast<uint64_t> (range.length);
+  Op.FillPattern4 = pattern4;
+  [_cmdBuf appendCommandOp:Op];
+}
+
 - (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
           sourceOffset:(NSUInteger)sourceOffset
               toBuffer:(id<MTLBuffer>)destinationBuffer
@@ -1281,9 +1457,7 @@ MtlCullToAc (MTLCullMode Mode)
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  (void)sourceSlice;
   (void)sourceLevel;
-  (void)destinationSlice;
   (void)destinationLevel;
   if ((sourceTexture == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
@@ -1300,22 +1474,27 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
   }
 
-  // Prefer hardware A2D 2D copy when both textures are linear 64B-aligned 32-bit/8-bit surfaces.
-  bool CanUseA2d = ((Src.bytesPerRow & 63u) == 0u) && ((Dst.bytesPerRow & 63u) == 0u) && (Src.gpuIova != 0ULL) &&
-                   (Dst.gpuIova != 0ULL) && (AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat) == 4u) &&
+  NSUInteger DepthCount  = std::max<NSUInteger> (sourceSize.depth, 1u);
+  uint64_t   SrcSliceOff = static_cast<uint64_t> (sourceSlice + sourceOrigin.z) * Src.bytesPerImage;
+  uint64_t   DstSliceOff = static_cast<uint64_t> (destinationSlice + destinationOrigin.z) * Dst.bytesPerImage;
+
+  // Prefer hardware A2D 2D copy for single-plane 64B-aligned 32-bit surfaces.
+  bool CanUseA2d = (DepthCount == 1u) && ((Src.bytesPerRow & 63u) == 0u) && ((Dst.bytesPerRow & 63u) == 0u) &&
+                   (Src.gpuIova != 0ULL) && (Dst.gpuIova != 0ULL) &&
+                   (AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat) == 4u) &&
                    (AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat) == 4u);
   if (CanUseA2d) {
     AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
     if (PoolEntry != nullptr) {
       AcAdreno::AcBlit2DCopyDesc Desc;
-      Desc.SrcGpuIova     = Src.gpuIova;
+      Desc.SrcGpuIova     = Src.gpuIova + SrcSliceOff;
       Desc.SrcWidth       = static_cast<uint32_t> (Src.width);
       Desc.SrcHeight      = static_cast<uint32_t> (Src.height);
       Desc.SrcBytesPerRow = Src.bytesPerRow;
       Desc.SrcFormat      = Src.adrenoFormat;
       Desc.SrcX           = static_cast<uint32_t> (sourceOrigin.x);
       Desc.SrcY           = static_cast<uint32_t> (sourceOrigin.y);
-      Desc.DstGpuIova     = Dst.gpuIova;
+      Desc.DstGpuIova     = Dst.gpuIova + DstSliceOff;
       Desc.DstWidth       = static_cast<uint32_t> (Dst.width);
       Desc.DstHeight      = static_cast<uint32_t> (Dst.height);
       Desc.DstBytesPerRow = Dst.bytesPerRow;
@@ -1342,29 +1521,62 @@ MtlCullToAc (MTLCullMode Mode)
     }
   }
 
-  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
-  AcAdreno::AcCommandOp Op;
-  Op.Kind      = AcAdreno::AcCommandOpKind::HostCopyTexture;
-  Op.SrcHandle = Src.kmdHandle;
-  Op.SrcCpuPtr = Src.cpuPtr;
-  Op.SrcSize   = Src.backingSize;
-  Op.SrcOffset =
-    static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-  Op.SrcRowBytes = Src.bytesPerRow;
-  Op.SrcSurface  = Src.iosurface;
-  Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
-  Op.DstHandle   = Dst.kmdHandle;
-  Op.DstCpuPtr   = Dst.cpuPtr;
-  Op.DstSize     = Dst.backingSize;
-  Op.DstOffset =
-    static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow + static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-  Op.DstRowBytes = Dst.bytesPerRow;
-  Op.DstSurface  = Dst.iosurface;
-  Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
-  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
-  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
-  Op.Bpp         = Bpp;
-  [_cmdBuf appendCommandOp:Op];
+  uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  for (NSUInteger z = 0; z < DepthCount; ++z) {
+    AcAdreno::AcCommandOp Op;
+    Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTexture;
+    Op.SrcHandle   = Src.kmdHandle;
+    Op.SrcCpuPtr   = Src.cpuPtr;
+    Op.SrcSize     = Src.backingSize;
+    Op.SrcOffset   = SrcSliceOff + static_cast<uint64_t> (z) * Src.bytesPerImage +
+                     static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow +
+                     static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = Src.bytesPerRow;
+    Op.SrcSurface  = Src.iosurface;
+    Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
+    Op.DstHandle   = Dst.kmdHandle;
+    Op.DstCpuPtr   = Dst.cpuPtr;
+    Op.DstSize     = Dst.backingSize;
+    Op.DstOffset   = DstSliceOff + static_cast<uint64_t> (z) * Dst.bytesPerImage +
+                     static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow +
+                     static_cast<uint64_t> (destinationOrigin.x) * Bpp;
+    Op.DstRowBytes = Dst.bytesPerRow;
+    Op.DstSurface  = Dst.iosurface;
+    Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
+    Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+    Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+    Op.Bpp         = Bpp;
+    [_cmdBuf appendCommandOp:Op];
+  }
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+            sourceSlice:(NSUInteger)sourceSlice
+            sourceLevel:(NSUInteger)sourceLevel
+              toTexture:(id<MTLTexture>)destinationTexture
+       destinationSlice:(NSUInteger)destinationSlice
+       destinationLevel:(NSUInteger)destinationLevel
+             sliceCount:(NSUInteger)sliceCount
+             levelCount:(NSUInteger)levelCount
+{
+  (void)levelCount;
+  if ((sourceTexture == nil) || (destinationTexture == nil) || (sliceCount == 0u)) {
+    return;
+  }
+  MTLSize Sz = MTLSizeMake (std::min (sourceTexture.width, destinationTexture.width),
+                            std::min (sourceTexture.height, destinationTexture.height),
+                            std::min (sourceTexture.depth, destinationTexture.depth));
+  for (NSUInteger s = 0; s < sliceCount; ++s) {
+    [self copyFromTexture:sourceTexture
+              sourceSlice:(sourceSlice + s)
+              sourceLevel:sourceLevel
+             sourceOrigin:MTLOriginMake (0u, 0u, 0u)
+               sourceSize:Sz
+                toTexture:destinationTexture
+         destinationSlice:(destinationSlice + s)
+         destinationLevel:destinationLevel
+        destinationOrigin:MTLOriginMake (0u, 0u, 0u)];
+  }
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture
@@ -1395,8 +1607,6 @@ MtlCullToAc (MTLCullMode Mode)
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  (void)sourceBytesPerImage;
-  (void)destinationSlice;
   (void)destinationLevel;
   if ((sourceBuffer == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
@@ -1413,27 +1623,59 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
   }
 
-  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat);
-  AcAdreno::AcCommandOp Op;
-  Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyBufferToTexture;
-  Op.SrcHandle   = Src.kmdHandle;
-  Op.SrcCpuPtr   = Src.gpuBuffer.CpuPtr;
-  Op.SrcSize     = Src.gpuBuffer.Size;
-  Op.SrcOffset   = static_cast<uint64_t> (sourceOffset);
-  Op.SrcRowBytes = (sourceBytesPerRow > 0u) ? static_cast<uint32_t> (sourceBytesPerRow)
-                                            : static_cast<uint32_t> (sourceSize.width * Bpp);
-  Op.DstHandle   = Dst.kmdHandle;
-  Op.DstCpuPtr   = Dst.cpuPtr;
-  Op.DstSize     = Dst.backingSize;
-  Op.DstOffset =
-    static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow + static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-  Op.DstRowBytes = Dst.bytesPerRow;
-  Op.DstSurface  = Dst.iosurface;
-  Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
-  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
-  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
-  Op.Bpp         = Bpp;
-  [_cmdBuf appendCommandOp:Op];
+  uint32_t   Bpp        = AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat);
+  uint32_t   SrcRow     = (sourceBytesPerRow > 0u) ? static_cast<uint32_t> (sourceBytesPerRow)
+                                                   : static_cast<uint32_t> (sourceSize.width * Bpp);
+  uint64_t   SrcImg     = (sourceBytesPerImage > 0u) ? static_cast<uint64_t> (sourceBytesPerImage)
+                                                     : (static_cast<uint64_t> (SrcRow) * sourceSize.height);
+  NSUInteger DepthCount = std::max<NSUInteger> (sourceSize.depth, 1u);
+  uint64_t   DstBaseOff = static_cast<uint64_t> (destinationSlice + destinationOrigin.z) * Dst.bytesPerImage;
+
+  for (NSUInteger z = 0; z < DepthCount; ++z) {
+    AcAdreno::AcCommandOp Op;
+    Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyBufferToTexture;
+    Op.SrcHandle   = Src.kmdHandle;
+    Op.SrcCpuPtr   = Src.gpuBuffer.CpuPtr;
+    Op.SrcSize     = Src.gpuBuffer.Size;
+    Op.SrcOffset   = static_cast<uint64_t> (sourceOffset) + static_cast<uint64_t> (z) * SrcImg;
+    Op.SrcRowBytes = SrcRow;
+    Op.DstHandle   = Dst.kmdHandle;
+    Op.DstCpuPtr   = Dst.cpuPtr;
+    Op.DstSize     = Dst.backingSize;
+    Op.DstOffset   = DstBaseOff + static_cast<uint64_t> (z) * Dst.bytesPerImage +
+                     static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow +
+                     static_cast<uint64_t> (destinationOrigin.x) * Bpp;
+    Op.DstRowBytes = Dst.bytesPerRow;
+    Op.DstSurface  = Dst.iosurface;
+    Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
+    Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+    Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+    Op.Bpp         = Bpp;
+    [_cmdBuf appendCommandOp:Op];
+  }
+}
+
+- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer
+          sourceOffset:(NSUInteger)sourceOffset
+     sourceBytesPerRow:(NSUInteger)sourceBytesPerRow
+   sourceBytesPerImage:(NSUInteger)sourceBytesPerImage
+            sourceSize:(MTLSize)sourceSize
+             toTexture:(id<MTLTexture>)destinationTexture
+      destinationSlice:(NSUInteger)destinationSlice
+      destinationLevel:(NSUInteger)destinationLevel
+     destinationOrigin:(MTLOrigin)destinationOrigin
+               options:(MTLBlitOption)options
+{
+  (void)options;
+  [self copyFromBuffer:sourceBuffer
+           sourceOffset:sourceOffset
+      sourceBytesPerRow:sourceBytesPerRow
+    sourceBytesPerImage:sourceBytesPerImage
+             sourceSize:sourceSize
+              toTexture:destinationTexture
+       destinationSlice:destinationSlice
+       destinationLevel:destinationLevel
+      destinationOrigin:destinationOrigin];
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture
@@ -1446,9 +1688,7 @@ MtlCullToAc (MTLCullMode Mode)
     destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
   destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
-  (void)sourceSlice;
   (void)sourceLevel;
-  (void)destinationBytesPerImage;
   if ((sourceTexture == nil) || (destinationBuffer == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1464,27 +1704,151 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.gpuBuffer.Size modified:YES];
   }
 
-  uint32_t              Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
-  AcAdreno::AcCommandOp Op;
-  Op.Kind      = AcAdreno::AcCommandOpKind::HostCopyTextureToBuffer;
-  Op.SrcHandle = Src.kmdHandle;
-  Op.SrcCpuPtr = Src.cpuPtr;
-  Op.SrcSize   = Src.backingSize;
-  Op.SrcOffset =
-    static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-  Op.SrcRowBytes = Src.bytesPerRow;
-  Op.SrcSurface  = Src.iosurface;
-  Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
-  Op.DstHandle   = Dst.kmdHandle;
-  Op.DstCpuPtr   = Dst.gpuBuffer.CpuPtr;
-  Op.DstSize     = Dst.gpuBuffer.Size;
-  Op.DstOffset   = static_cast<uint64_t> (destinationOffset);
-  Op.DstRowBytes = (destinationBytesPerRow > 0u) ? static_cast<uint32_t> (destinationBytesPerRow)
-                                                 : static_cast<uint32_t> (sourceSize.width * Bpp);
-  Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
-  Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
-  Op.Bpp         = Bpp;
-  [_cmdBuf appendCommandOp:Op];
+  uint32_t   Bpp        = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  uint32_t   DstRow     = (destinationBytesPerRow > 0u) ? static_cast<uint32_t> (destinationBytesPerRow)
+                                                        : static_cast<uint32_t> (sourceSize.width * Bpp);
+  uint64_t   DstImg     = (destinationBytesPerImage > 0u) ? static_cast<uint64_t> (destinationBytesPerImage)
+                                                          : (static_cast<uint64_t> (DstRow) * sourceSize.height);
+  NSUInteger DepthCount = std::max<NSUInteger> (sourceSize.depth, 1u);
+  uint64_t   SrcBaseOff = static_cast<uint64_t> (sourceSlice + sourceOrigin.z) * Src.bytesPerImage;
+
+  for (NSUInteger z = 0; z < DepthCount; ++z) {
+    AcAdreno::AcCommandOp Op;
+    Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTextureToBuffer;
+    Op.SrcHandle   = Src.kmdHandle;
+    Op.SrcCpuPtr   = Src.cpuPtr;
+    Op.SrcSize     = Src.backingSize;
+    Op.SrcOffset   = SrcBaseOff + static_cast<uint64_t> (z) * Src.bytesPerImage +
+                     static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow +
+                     static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = Src.bytesPerRow;
+    Op.SrcSurface  = Src.iosurface;
+    Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
+    Op.DstHandle   = Dst.kmdHandle;
+    Op.DstCpuPtr   = Dst.gpuBuffer.CpuPtr;
+    Op.DstSize     = Dst.gpuBuffer.Size;
+    Op.DstOffset   = static_cast<uint64_t> (destinationOffset) + static_cast<uint64_t> (z) * DstImg;
+    Op.DstRowBytes = DstRow;
+    Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
+    Op.CopyHeight  = static_cast<uint32_t> (sourceSize.height);
+    Op.Bpp         = Bpp;
+    [_cmdBuf appendCommandOp:Op];
+  }
+}
+
+- (void)copyFromTexture:(id<MTLTexture>)sourceTexture
+               sourceSlice:(NSUInteger)sourceSlice
+               sourceLevel:(NSUInteger)sourceLevel
+              sourceOrigin:(MTLOrigin)sourceOrigin
+                sourceSize:(MTLSize)sourceSize
+                  toBuffer:(id<MTLBuffer>)destinationBuffer
+         destinationOffset:(NSUInteger)destinationOffset
+    destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
+  destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+                   options:(MTLBlitOption)options
+{
+  (void)options;
+  [self copyFromTexture:sourceTexture
+                 sourceSlice:sourceSlice
+                 sourceLevel:sourceLevel
+                sourceOrigin:sourceOrigin
+                  sourceSize:sourceSize
+                    toBuffer:destinationBuffer
+           destinationOffset:destinationOffset
+      destinationBytesPerRow:destinationBytesPerRow
+    destinationBytesPerImage:destinationBytesPerImage];
+}
+
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture
+{
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+  (void)slice;
+  (void)level;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture
+{
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+  (void)slice;
+  (void)level;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture readAccessPattern:(NSInteger)pattern
+{
+  (void)pattern;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture
+                 readAccessPattern:(NSInteger)pattern
+                      readAccessor:(NSInteger)accessor
+{
+  (void)pattern;
+  (void)accessor;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture
+                 readAccessPattern:(NSInteger)pattern
+                      readAccessor:(NSInteger)accessor
+                             slice:(NSUInteger)slice
+                             level:(NSUInteger)level
+{
+  (void)pattern;
+  (void)accessor;
+  (void)slice;
+  (void)level;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)optimizeContentsForTexture:(id<MTLTexture>)texture
+                 readAccessPattern:(NSInteger)pattern
+                             slice:(NSUInteger)slice
+                             level:(NSUInteger)level
+{
+  (void)pattern;
+  (void)slice;
+  (void)level;
+  [_cmdBuf retainResource:texture];
+}
+
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture
+{
+  (void)texture;
+}
+
+- (void)invalidateCompressedTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+  (void)texture;
+  (void)slice;
+  (void)level;
+}
+
+- (void)useResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
+}
+
+- (void)barrierAfterQueueStages:(NSUInteger)afterStages beforeStages:(NSUInteger)beforeStages
+{
+  (void)afterStages;
+  (void)beforeStages;
 }
 
 - (void)synchronizeResource:(id<MTLResource>)resource

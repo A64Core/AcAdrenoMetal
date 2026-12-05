@@ -35,6 +35,7 @@ struct AcTrackedBuffer {
 enum class AcCommandOpKind : uint8_t {
   GpuIb = 0,
   HostFillBuffer,
+  HostFillBuffer4,
   HostCopyBuffer,
   HostCopyTexture,
   HostCopyBufferToTexture,
@@ -44,30 +45,31 @@ enum class AcCommandOpKind : uint8_t {
 };
 
 struct AcCommandOp {
-  AcCommandOpKind Kind        = AcCommandOpKind::GpuIb;
-  uint64_t        IbIova      = 0ULL;
-  uint32_t        IbDwords    = 0u;
-  uint32_t        SrcHandle   = 0u;
-  uint8_t        *SrcCpuPtr   = nullptr;
-  uint64_t        SrcSize     = 0ULL;
-  uint64_t        SrcOffset   = 0ULL;
-  uint32_t        SrcRowBytes = 0u;
-  uint32_t        DstHandle   = 0u;
-  uint8_t        *DstCpuPtr   = nullptr;
-  uint64_t        DstSize     = 0ULL;
-  uint64_t        DstOffset   = 0ULL;
-  uint32_t        DstRowBytes = 0u;
-  uint64_t        CopyBytes   = 0ULL;
-  uint32_t        CopyWidth   = 0u;
-  uint32_t        CopyHeight  = 0u;
-  uint32_t        Bpp         = 4u;
-  uint8_t         FillValue   = 0u;
-  uint64_t        EventValue  = 0ULL;
-  IOSurfaceRef    SrcSurface  = nullptr;
-  IOSurfaceRef    DstSurface  = nullptr;
-  uint32_t        SrcPlane    = 0u;
-  uint32_t        DstPlane    = 0u;
-  id              EventObj    = nil;
+  AcCommandOpKind Kind         = AcCommandOpKind::GpuIb;
+  uint64_t        IbIova       = 0ULL;
+  uint32_t        IbDwords     = 0u;
+  uint32_t        SrcHandle    = 0u;
+  uint8_t        *SrcCpuPtr    = nullptr;
+  uint64_t        SrcSize      = 0ULL;
+  uint64_t        SrcOffset    = 0ULL;
+  uint32_t        SrcRowBytes  = 0u;
+  uint32_t        DstHandle    = 0u;
+  uint8_t        *DstCpuPtr    = nullptr;
+  uint64_t        DstSize      = 0ULL;
+  uint64_t        DstOffset    = 0ULL;
+  uint32_t        DstRowBytes  = 0u;
+  uint64_t        CopyBytes    = 0ULL;
+  uint32_t        CopyWidth    = 0u;
+  uint32_t        CopyHeight   = 0u;
+  uint32_t        Bpp          = 4u;
+  uint8_t         FillValue    = 0u;
+  uint32_t        FillPattern4 = 0u;
+  uint64_t        EventValue   = 0ULL;
+  IOSurfaceRef    SrcSurface   = nullptr;
+  IOSurfaceRef    DstSurface   = nullptr;
+  uint32_t        SrcPlane     = 0u;
+  uint32_t        DstPlane     = 0u;
+  id              EventObj     = nil;
 };
 
 AcPixelFormat      AcPixelFormatFromMtl (MTLPixelFormat Fmt);

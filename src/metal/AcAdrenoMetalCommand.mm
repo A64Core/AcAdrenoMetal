@@ -51,6 +51,17 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       }
       break;
 
+    case AcAdreno::AcCommandOpKind::HostFillBuffer4:
+      if ((Op.DstCpuPtr != nullptr) && (Op.CopyBytes > 0u)) {
+        uint8_t *Dst   = Op.DstCpuPtr + Op.DstOffset;
+        size_t   Count = static_cast<size_t> (Op.CopyBytes) / sizeof (uint32_t);
+        for (size_t i = 0; i < Count; ++i) {
+          std::memcpy (Dst + i * sizeof (uint32_t), &Op.FillPattern4, sizeof (uint32_t));
+        }
+        FlushOut (Op.DstHandle, Op.DstSize);
+      }
+      break;
+
     case AcAdreno::AcCommandOpKind::HostCopyBuffer:
       if ((Op.SrcCpuPtr != nullptr) && (Op.DstCpuPtr != nullptr) && (Op.CopyBytes > 0u)) {
         FlushIn (Op.SrcHandle, Op.SrcSize);
