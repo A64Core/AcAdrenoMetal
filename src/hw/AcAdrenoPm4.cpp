@@ -2129,16 +2129,17 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     bool UsesIjLinear        = (IjLinearPix != kInvalidReg);
     bool UsesIjLinearCent    = (IjLinearCent != kInvalidReg);
     bool UsesIjLinearSample  = (IjLinearSample != kInvalidReg);
-    bool UsesAnyIj =
-      UsesIjPersp || UsesIjPerspCentroid || UsesIjPerspSample || UsesIjLinear || UsesIjLinearCent || UsesIjLinearSample;
 
-    uint8_t CoordMask  = Fs.UsesFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
-    uint8_t XyCoordReg = (Fs.UsesFragCoord && ((CoordMask & 0x3u) != 0u)) ? Fs.FragCoordRegId : kInvalidReg;
-    uint8_t ZwCoordReg =
-      (Fs.UsesFragCoord && ((CoordMask & 0xCu) != 0u)) ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
-    bool UsesFace     = (Fs.FaceRegId != kInvalidReg);
-    bool UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
-    bool UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
+    bool    HasFragCoord = Fs.UsesFragCoord && (Fs.FragCoordRegId != kInvalidReg);
+    uint8_t CoordMask    = HasFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
+    uint8_t XyCoordReg   = HasFragCoord ? Fs.FragCoordRegId : kInvalidReg;
+    uint8_t ZwCoordReg   = HasFragCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
+    bool    UsesFace     = (Fs.FaceRegId != kInvalidReg);
+    bool    UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
+    bool    UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
+    bool    NeedSize     = UsesFace || (CoordMask != 0u);
+
+    Cs.EmitReg (REG_A6XX_SP_LB_PARAM_LIMIT, A6XX_SP_LB_PARAM_LIMIT_PRIMALLOCTHRESHOLD (7u));
 
     Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_0, A6XX_SP_REG_PROG_ID_0_FACEREGID (Fs.FaceRegId) |
                                              A6XX_SP_REG_PROG_ID_0_SAMPLEID (Fs.SampleIdRegId) |
@@ -2156,26 +2157,24 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     uint32_t InterpCntl = (UsesIjPersp ? A6XX_RB_INTERP_CNTL_IJ_PERSP_PIXEL : 0u) |
                           (UsesIjPerspCentroid ? A6XX_RB_INTERP_CNTL_IJ_PERSP_CENTROID : 0u) |
                           (UsesIjPerspSample ? A6XX_RB_INTERP_CNTL_IJ_PERSP_SAMPLE : 0u) |
-                          (UsesIjLinear ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL : 0u) |
+                          ((UsesIjLinear || NeedSize) ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL : 0u) |
                           (UsesIjLinearCent ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_CENTROID : 0u) |
                           (UsesIjLinearSample ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_SAMPLE : 0u) |
-                          (Fs.UsesFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (CoordMask) : 0u);
-    Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL,
-                InterpCntl |
-                  (((Fs.TotalIn != 0u) || UsesAnyIj || Fs.UsesFragCoord) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
+                          (HasFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (CoordMask) : 0u);
+    Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL, InterpCntl | ((Fs.TotalIn != 0u) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
     Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, InterpCntl);
     Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
-                (Fs.UsesFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u) |
+                (HasFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u) |
                   (UsesFace ? A6XX_RB_PS_INPUT_CNTL_FACENESS : 0u) |
                   (UsesSampleId ? A6XX_RB_PS_INPUT_CNTL_SAMPLEID : 0u) |
                   (UsesSampMask ? A6XX_RB_PS_INPUT_CNTL_SAMPLEMASK : 0u));
-    Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, ((Fs.HasKill || FsWritesZ) ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
+    Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, (FsWritesZ ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
     Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
                                         ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) |
                                         A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
     Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
                 A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
-                  (UsesAnyIj ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
+                  (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
 
     // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
     uint32_t InterpModes[8] = {};

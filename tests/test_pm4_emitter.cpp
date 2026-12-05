@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <llvm/AsmParser/Parser.h>
@@ -46,7 +47,8 @@ OddParity (uint32_t V)
 
 // Walks every Type-4 and Type-7 packet in an Adreno A6xx IB and verifies header parity and exact length.
 bool
-ValidatePm4Stream (const uint32_t *Dwords, uint32_t Count, uint32_t *OutPkt4Count, uint32_t *OutPkt7Count)
+ValidatePm4Stream (const uint32_t *Dwords, uint32_t Count, uint32_t *OutPkt4Count, uint32_t *OutPkt7Count,
+                   std::unordered_map<uint32_t, uint32_t> *OutRegs = nullptr)
 {
   uint32_t Pos = 0u;
   uint32_t N4  = 0u;
@@ -62,6 +64,11 @@ ValidatePm4Stream (const uint32_t *Dwords, uint32_t Count, uint32_t *OutPkt4Coun
       if ((CntPar != OddParity (Cnt)) || (RegPar != OddParity (Reg)) || (Pos + Cnt > Count)) {
         fprintf (stderr, "FAIL: invalid PKT4 at dword %u (hdr=0x%08x)\n", Pos - 1u, Hdr);
         return false;
+      }
+      if (OutRegs != nullptr) {
+        for (uint32_t i = 0u; i < Cnt; ++i) {
+          (*OutRegs)[Reg + i] = Dwords[Pos + i];
+        }
       }
       Pos += Cnt;
       ++N4;
@@ -255,6 +262,88 @@ define <4 x float> @tri_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
     return 1;
   }
   printf ("PASS: SYSMEM 3D RenderPass PM4 validated (%u dwords: %u PKT4, %u PKT7)\n", RpPm4.Count (), N4, N7);
+
+  // 3. Compile FS using [[position]] + discard_fragment (no varyings) and verify A6xx FS input/output registers.
+  static const char kFragCoordIr[] = R"IR(
+declare void @air.discard_fragment()
+define <4 x float> @fc_fs(<4 x float> %pos) {
+  %x = extractelement <4 x float> %pos, i32 0
+  %y = extractelement <4 x float> %pos, i32 1
+  %cmp = fcmp olt float %x, 0.0
+  br i1 %cmp, label %kill, label %keep
+kill:
+  call void @air.discard_fragment()
+  br label %keep
+keep:
+  %r0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  %r1 = insertelement <4 x float> %r0, float %y, i32 1
+  ret <4 x float> %r1
+}
+!air.fragment = !{!0}
+!0 = !{ptr @fc_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0}
+!3 = !{!4}
+!4 = !{i32 0, !"air.position"}
+)IR";
+
+  std::vector<uint8_t>       FcBc;
+  AcAdreno::AcCompiledShader FcCompiled;
+  if (!AssembleIr (kFragCoordIr, FcBc) ||
+      !Compiler.CompileAirBitcode (FcBc.data (), FcBc.size (), "fc_fs", nullptr, Opts, &FcCompiled, &Err)) {
+    fprintf (stderr, "FAIL: compile fc_fs: %s\n", Err.c_str ());
+    return 1;
+  }
+
+  AcAdreno::AcPm4Stream      FcPm4;
+  AcAdreno::AcRenderPassDesc FcRp;
+  FcRp.ColorGpuIova  = 0x100100000ULL;
+  FcRp.Width         = 64u;
+  FcRp.Height        = 64u;
+  FcRp.BytesPerRow   = 256u;
+  FcRp.ColorFormat   = AcAdreno::AcPixelFormat::BGRA8Unorm;
+  FcRp.ScratchTsIova = PoolBuf.GpuIova + 128ULL;
+
+  AcAdreno::AcDrawDesc FcDraw;
+  FcDraw.VertexShader   = &VsCompiled;
+  FcDraw.FragmentShader = &FcCompiled;
+  FcDraw.VertexCount    = 3u;
+  FcDraw.VsBuffers      = {{0u, 0x100200000ULL, 4096u}};
+  FcRp.Draws.push_back (FcDraw);
+
+  if (!AcAdreno::EmitSysmemRenderPass (FcPm4, Pool, FcRp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(fc_fs): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> FcRegs;
+  if (!ValidatePm4Stream (FcPm4.Data (), FcPm4.Count (), &N4, &N7, &FcRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegGrasClInterpCntl       = 0x8005u;
+  constexpr uint32_t kRegRbInterpCntl           = 0x8809u;
+  constexpr uint32_t kRegRbPsOutputCntl         = 0x880bu;
+  constexpr uint32_t kRegSpPsInitialTexLoadCntl = 0xa99eu;
+  constexpr uint32_t kRegSpLbParamLimit         = 0xb982u;
+  constexpr uint32_t kRegSpRegProgId2           = 0xb985u;
+
+  uint32_t GrasInterp   = FcRegs[kRegGrasClInterpCntl];
+  uint32_t RbInterp     = FcRegs[kRegRbInterpCntl];
+  uint32_t RbPsOut      = FcRegs[kRegRbPsOutputCntl];
+  uint32_t InitTex      = FcRegs[kRegSpPsInitialTexLoadCntl];
+  uint32_t LbParamLimit = FcRegs[kRegSpLbParamLimit];
+  uint32_t ProgId2      = FcRegs[kRegSpRegProgId2];
+  uint32_t XyCoordReg   = (ProgId2 >> 16) & 0xFFu;
+  uint32_t ZwCoordReg   = (ProgId2 >> 24) & 0xFFu;
+  if (((GrasInterp & 0x8u) == 0u) || ((RbInterp & 0x8u) == 0u) || ((GrasInterp & 0x3C0u) == 0u) ||
+      ((RbInterp & 0x400u) != 0u) || ((RbPsOut & 0x2u) != 0u) || ((InitTex & 0x8u) == 0u) || (LbParamLimit != 7u) ||
+      (XyCoordReg == 0xFCu) || (ZwCoordReg != ((XyCoordReg + 2u) & 0xFFu))) {
+    fprintf (stderr,
+             "FAIL: fc_fs regs mismatch (gras=0x%08x rb=0x%08x psOut=0x%08x initTex=0x%08x lb=0x%x prog2=0x%08x)\n",
+             GrasInterp, RbInterp, RbPsOut, InitTex, LbParamLimit, ProgId2);
+    return 1;
+  }
+  printf ("PASS: FragCoord+discard PM4 regs validated (gras=0x%x rb=0x%x prog2=0x%08x initTex=0x%x)\n", GrasInterp,
+          RbInterp, ProgId2, InitTex);
 
   // Verify SubmitIB mock path.
   AcAdreno::AcPoolSlice IbSlice;
