@@ -995,6 +995,20 @@ EmitA6xxStaticBaseline (AcPm4Stream &Cs)
   Cs.EmitReg (REG_A6XX_RB_DBG_ECO_CNTL, 0x00100000u);
 }
 
+// Uploads a 128-byte zeroed border color table and binds both GFX and CS border color bases.
+void
+EmitBorderColorBase (AcPm4Stream &Cs, AcLinearPool &Pool)
+{
+  uint8_t     ZeroBorder[128] = {};
+  AcPoolSlice BorderSlice;
+  uint64_t    BorderIova = 0ULL;
+  if (Pool.Upload (ZeroBorder, sizeof (ZeroBorder), 128u, &BorderSlice)) {
+    BorderIova = BorderSlice.GpuIova;
+  }
+  Cs.EmitReg64 (REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, BorderIova);
+  Cs.EmitReg64 (REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, BorderIova);
+}
+
 } // namespace
 
 void
@@ -1183,6 +1197,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
 
   // 2. Preamble: static baseline state, then enter RM6_COMPUTE.
   EmitA6xxStaticBaseline (Cs);
+  EmitBorderColorBase (Cs, Pool);
   Cs.EmitSetMarker (RM6_COMPUTE);
 
   // 3. SP_CS_CONST_CONFIG + SP_CS_CONFIG.
@@ -1374,6 +1389,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
   // 1. Baseline 3D restore state (matches Mesa fd6_emit_restore + fd6_emit_sysmem_prep).
   EmitA6xxStaticBaseline (Cs);
+  EmitBorderColorBase (Cs, Pool);
 
   // Disable all inherited draw state groups & VFD buffers.
   Cs.Pkt7 (CP_SET_DRAW_STATE, 3u);
@@ -1391,7 +1407,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_GRAS_MODE_CNTL, 0x2u);
   Cs.EmitReg (REG_A6XX_GRAS_SC_CNTL, A6XX_GRAS_SC_CNTL_CCUSINGLECACHELINESIZE (2u));
   Cs.EmitReg (REG_A6XX_VFD_RENDER_MODE, RENDERING_PASS);
-  Cs.EmitReg (REG_A6XX_VPC_SO_OVERRIDE, A6XX_VPC_SO_OVERRIDE_DISABLE);
+  Cs.EmitReg (REG_A6XX_VPC_SO_OVERRIDE, 0u);
+  Cs.EmitReg (REG_A6XX_PC_DGEN_SO_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_LRZ_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_LRZ_CNTL, 0u);
   Cs.EmitReg64 (REG_A6XX_GRAS_LRZ_BUFFER_BASE, 0ULL);
@@ -1586,9 +1603,11 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.Emit (A6XX_GRAS_SC_SCREEN_SCISSOR_BR_X (Pass.Width - 1u) | A6XX_GRAS_SC_SCREEN_SCISSOR_BR_Y (Pass.Height - 1u));
 
   Cs.EmitReg (REG_A6XX_GRAS_SC_BIN_CNTL, A6XX_GRAS_SC_BIN_CNTL_RENDER_MODE (RENDERING_PASS) |
-                                           A6XX_GRAS_SC_BIN_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM));
-  Cs.EmitReg (REG_A6XX_RB_CNTL,
-              A6XX_RB_CNTL_RENDER_MODE (RENDERING_PASS) | A6XX_RB_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM));
+                                           A6XX_GRAS_SC_BIN_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM) |
+                                           A6XX_GRAS_SC_BIN_CNTL_LRZ_FEEDBACK_ZMODE_MASK (LRZ_FEEDBACK_EARLY_Z_LATE_Z));
+  Cs.EmitReg (REG_A6XX_RB_CNTL, A6XX_RB_CNTL_RENDER_MODE (RENDERING_PASS) |
+                                  A6XX_RB_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM) |
+                                  A6XX_RB_CNTL_LRZ_FEEDBACK_ZMODE_MASK (LRZ_FEEDBACK_EARLY_Z_LATE_Z));
   Cs.EmitReg (REG_A6XX_RB_RENDER_CNTL, A6XX_RB_RENDER_CNTL_CCUSINGLECACHELINESIZE (2u));
 
   // Viewport: Metal NDC x in [-1, 1], y in [-1, 1] (top-down -> yscale = -h/2, yoff = h/2), z in [0, 1].
@@ -2109,14 +2128,16 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                 A6XX_SP_PS_CONFIG_ENABLED | A6XX_SP_PS_CONFIG_NTEX (FsNumTex) | A6XX_SP_PS_CONFIG_NSAMP (FsNumSamp));
 
     enum a6xx_threadsize FsThrSz = Fs.DoubleThreadsize ? THREAD128 : THREAD64;
-    Cs.EmitReg (
-      REG_A6XX_SP_PS_CNTL_0,
-      A6XX_SP_PS_CNTL_0_HALFREGFOOTPRINT (Fs.HalfRegCount) | A6XX_SP_PS_CNTL_0_FULLREGFOOTPRINT (Fs.FullRegCount) |
-        A6XX_SP_PS_CNTL_0_BRANCHSTACK (Fs.BranchStack) | A6XX_SP_PS_CNTL_0_THREADSIZE (FsThrSz) |
-        ((Fs.TotalIn != 0u) ? A6XX_SP_PS_CNTL_0_VARYING : 0u) | (Fs.NeedFullQuad ? A6XX_SP_PS_CNTL_0_LODPIXMASK : 0u) |
-        A6XX_SP_PS_CNTL_0_INOUTREGOVERLAP | (Fs.NeedPixLod ? A6XX_SP_PS_CNTL_0_PIXLODENABLE : 0u) |
-        (Fs.EarlyPreamble ? A6XX_SP_PS_CNTL_0_EARLYPREAMBLE : 0u) |
-        (Fs.MergedRegs ? A6XX_SP_PS_CNTL_0_MERGEDREGS : 0u));
+    uint32_t             FsBranchStack =
+      (Fs.BranchStack > 0u) ? std::min<uint32_t> ((std::max<uint32_t> (Fs.BranchStack + 2u, 4u) + 1u) & ~1u, 64u) : 0u;
+    Cs.EmitReg (REG_A6XX_SP_PS_CNTL_0,
+                A6XX_SP_PS_CNTL_0_HALFREGFOOTPRINT (Fs.HalfRegCount) |
+                  A6XX_SP_PS_CNTL_0_FULLREGFOOTPRINT (Fs.FullRegCount) | A6XX_SP_PS_CNTL_0_BRANCHSTACK (FsBranchStack) |
+                  A6XX_SP_PS_CNTL_0_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_CNTL_0_VARYING : 0u) |
+                  (Fs.NeedFullQuad ? A6XX_SP_PS_CNTL_0_LODPIXMASK : 0u) | A6XX_SP_PS_CNTL_0_INOUTREGOVERLAP |
+                  (Fs.NeedPixLod ? A6XX_SP_PS_CNTL_0_PIXLODENABLE : 0u) |
+                  (Fs.EarlyPreamble ? A6XX_SP_PS_CNTL_0_EARLYPREAMBLE : 0u) |
+                  (Fs.MergedRegs ? A6XX_SP_PS_CNTL_0_MERGEDREGS : 0u));
     Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Fs.InstrLenUnits);
     Cs.EmitReg (REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
     Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsSlice.GpuIova);

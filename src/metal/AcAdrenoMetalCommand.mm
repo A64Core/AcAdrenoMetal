@@ -300,9 +300,6 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
           FlushBatch (false);
         }
 
-        uint64_t SchedEnd = mach_absolute_time ();
-        [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:ExecErr];
-
         if ((ExecErr == nil) && (LastFence != 0ULL)) {
           bool WaitOk = false;
           {
@@ -322,6 +319,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
             }
           }
         }
+
+        uint64_t SchedEnd = mach_absolute_time ();
+        [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:ExecErr];
 
         if (RawPool != nullptr) {
           [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
@@ -406,6 +406,36 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       FlushBatch (false);
     }
 
+    // When this command buffer writes to shared/IOSurface backing stores, wait for GPU completion
+    // and invalidate CPU caches before signaling didSchedule so display consumers never scan out
+    // partially rendered frames or stale cache lines.
+    bool HasModified = false;
+    for (const auto &Tb : Tracked) {
+      if (Tb.Modified && (Tb.Handle != 0u) && (Tb.Size > 0u)) {
+        HasModified = true;
+        break;
+      }
+    }
+
+    bool AlreadyInvalidated = false;
+    if ((SubmitErr == nil) && (LastFence != 0ULL) && HasModified) {
+      bool WaitOk = false;
+      {
+        std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+        WaitOk = [_device kmd]->WaitFence (LastFence, 10000u);
+        for (const auto &Tb : Tracked) {
+          if (Tb.Modified && (Tb.Handle != 0u) && (Tb.Size > 0u)) {
+            [_device kmd]->FlushCache (Tb.Handle, 0u, Tb.Size, true);
+          }
+        }
+      }
+      LastFence          = 0ULL;
+      AlreadyInvalidated = true;
+      if (!WaitOk) {
+        SubmitErr = AcAdreno::AcMakeMetalError (11, "AcQcomAdreno WaitFence timed out");
+      }
+    }
+
     uint64_t SchedEnd = mach_absolute_time ();
     [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:SubmitErr];
 
@@ -427,7 +457,7 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       }
 
       // Invalidate CPU caches on all GPU-written shared/IOSurface buffers so CPU readback sees fresh DRAM.
-      {
+      if (!AlreadyInvalidated) {
         std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
         for (const auto &Tb : *SharedTracked) {
           if (Tb.Modified && (Tb.Handle != 0u) && (Tb.Size > 0u)) {

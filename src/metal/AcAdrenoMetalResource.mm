@@ -240,6 +240,10 @@
 
 - (void)waitUntilComplete
 {
+  if ((_device != nil) && !_gpuBuf.Uncached && (_gpuBuf.Handle != 0u) && (_gpuBuf.Size > 0u)) {
+    std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+    [_device kmd]->FlushCache (_gpuBuf.Handle, 0u, _gpuBuf.Size, true);
+  }
 }
 
 - (int)responsibleProcess
@@ -1041,6 +1045,12 @@
 
 - (void)waitUntilComplete
 {
+  uint32_t Handle = self.kmdHandle;
+  uint64_t Size   = self.backingSize;
+  if ((_device != nil) && self.isSharedCoherent && (Handle != 0u) && (Size > 0u)) {
+    std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+    [_device kmd]->FlushCache (Handle, 0u, Size, true);
+  }
 }
 
 - (int)responsibleProcess

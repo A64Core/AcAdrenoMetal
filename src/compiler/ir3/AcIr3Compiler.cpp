@@ -170,8 +170,14 @@ AcIr3Compiler::AcIr3Compiler (uint64_t ChipId) : mChipId (ChipId)
   mGpuName         = (Name != nullptr) ? Name : "FD6XX";
 
   struct ir3_compiler_options CompOpts = {};
+  CompOpts.bindless_fb_read_descriptor = -1;
+  CompOpts.bindless_fb_read_slot       = -1;
+  CompOpts.storage_16bit               = mDevInfo->props.storage_16bit;
+  CompOpts.storage_8bit                = mDevInfo->props.storage_8bit;
   mCompiler                            = ir3_compiler_create (nullptr, mDevId, mDevInfo, &CompOpts);
   if (mCompiler != nullptr) {
+    // Disable shader preamble pass (shps/getone/shpe) so texture/cat5 queries stay in main waves.
+    ir3_shader_debug = static_cast<enum ir3_shader_debug> (ir3_shader_debug | IR3_DBG_NOPREAMBLE);
     // Cap variable-workgroup-size compute shader worst-case occupancy to 256 threads
     // (4 waves at 64-wide, 2 waves at 128-wide) so shaders with workgroup barriers
     // and deep branchstacks always fit concurrently on A6xx SPs.
