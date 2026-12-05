@@ -389,6 +389,58 @@ entry:
     printf ("PASS: synthetic linked_fs (missing diagnostic): %s\n", Err.c_str ());
   }
 
+  static const char kTexReadOffsetIr[] = R"IR(
+declare ptr addrspace(2) @air.get_read_sampler()
+declare { <4 x i32>, i8 } @air.read_texture_2d.v4u32(ptr addrspace(1), ptr addrspace(2), <2 x i32>, <2 x i32>, i32, i32)
+
+define <4 x float> @tex_read_off_fs(ptr addrspace(1) %tex, <4 x float> %pos) {
+  %rs = call ptr addrspace(2) @air.get_read_sampler()
+  %fx = extractelement <4 x float> %pos, i32 0
+  %fy = extractelement <4 x float> %pos, i32 1
+  %ix = fptoui float %fx to i32
+  %iy = fptoui float %fy to i32
+  %c0 = insertelement <2 x i32> undef, i32 %ix, i32 0
+  %c1 = insertelement <2 x i32> %c0, i32 %iy, i32 1
+  %rd = call { <4 x i32>, i8 } @air.read_texture_2d.v4u32(ptr addrspace(1) %tex, ptr addrspace(2) %rs, <2 x i32> %c1, <2 x i32> <i32 2, i32 -1>, i32 0, i32 0)
+  %px = extractvalue { <4 x i32>, i8 } %rd, 0
+  %r0 = extractelement <4 x i32> %px, i32 0
+  %rf = uitofp i32 %r0 to float
+  %o0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %rf, i32 0
+  ret <4 x float> %o0
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @tex_read_off_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0}
+!3 = !{!4, !5}
+!4 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<uint>"}
+!5 = !{i32 1, !"air.position"}
+)IR";
+
+  {
+    std::vector<uint8_t> ReadBc;
+    if (!AssembleIrToBitcode (kTexReadOffsetIr, ReadBc)) {
+      fprintf (stderr, "FAIL: assemble synthetic tex_read_off_fs IR\n");
+      return false;
+    }
+    AcAdreno::AcCompileOptions Opts;
+    Opts.CaptureDisassembly = true;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (ReadBc.data (), ReadBc.size (), "tex_read_off_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic tex_read_off_fs: %s\n", Err.c_str ());
+      return false;
+    }
+    if ((Out.Disassembly.find ("add.u") == std::string::npos) &&
+        (Out.Disassembly.find ("add.s") == std::string::npos)) {
+      fprintf (stderr, "FAIL: synthetic tex_read_off_fs missing integer offset add in ISA:\n%s\n",
+               Out.Disassembly.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic tex_read_off_fs -> %3zu dwords\n", Out.IsaDwords.size ());
+  }
+
   return true;
 }
 

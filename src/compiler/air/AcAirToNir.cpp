@@ -1699,9 +1699,30 @@ AirToNirTranslator::TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef 
     }
   }
 
-  // Skip optional offset argument present in AIR 2.9 read_sampler form.
+  // Apply optional texel offset present in AIR 2.9 read_sampler form to spatial coordinates.
   if (HasReadSamp && (NextIdx < Call.arg_size ()) && !IsMs) {
-    NextIdx++;
+    llvm::Value *OffVal   = Call.getArgOperand (NextIdx++);
+    bool         IsZeroCi = false;
+    if (auto *Ci = llvm::dyn_cast<llvm::ConstantInt> (OffVal)) {
+      IsZeroCi = Ci->isZero ();
+    }
+    if (!llvm::isa<llvm::ConstantAggregateZero> (OffVal) && !IsZeroCi &&
+        OffVal->getType ()->getScalarType ()->isIntegerTy ()) {
+      nir_def *Off = GetDef (OffVal);
+      if (Off->bit_size != 32u) {
+        Off = nir_i2i32 (&mB, Off);
+      }
+      if (!IsArray && (Off->num_components == Coord->num_components)) {
+        Coord = nir_iadd (&mB, Coord, Off);
+      } else if (IsArray && (Off->num_components + 1u == Coord->num_components)) {
+        nir_def *Parts[4] = {};
+        for (unsigned c = 0; c < Off->num_components; ++c) {
+          Parts[c] = nir_iadd (&mB, nir_channel (&mB, Coord, c), nir_channel (&mB, Off, c));
+        }
+        Parts[Off->num_components] = nir_channel (&mB, Coord, Off->num_components);
+        Coord                      = nir_vec (&mB, Parts, Coord->num_components);
+      }
+    }
   }
 
   nir_def *Lod = nullptr;
