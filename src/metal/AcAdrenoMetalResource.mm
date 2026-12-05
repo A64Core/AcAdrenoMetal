@@ -102,32 +102,6 @@
   return _gpuBuf.GpuIova;
 }
 
-- (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle
-{
-  auto MapSwiz = [] (MTLTextureSwizzle S, uint8_t DefaultChan) -> uint8_t {
-    switch (S) {
-      case MTLTextureSwizzleZero:
-        return 4u;
-      case MTLTextureSwizzleOne:
-        return 5u;
-      case MTLTextureSwizzleRed:
-        return 0u;
-      case MTLTextureSwizzleGreen:
-        return 1u;
-      case MTLTextureSwizzleBlue:
-        return 2u;
-      case MTLTextureSwizzleAlpha:
-        return 3u;
-      default:
-        return DefaultChan;
-    }
-  };
-  outSwizzle[0] = MapSwiz (_swizzle.red, 0u);
-  outSwizzle[1] = MapSwiz (_swizzle.green, 1u);
-  outSwizzle[2] = MapSwiz (_swizzle.blue, 2u);
-  outSwizzle[3] = MapSwiz (_swizzle.alpha, 3u);
-}
-
 - (BOOL)isSharedCoherent
 {
   return !_gpuBuf.Uncached;
