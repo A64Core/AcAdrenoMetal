@@ -366,6 +366,78 @@ keep:
   printf ("PASS: FragCoord+discard PM4 regs validated (gras=0x%x rb=0x%x prog2=0x%08x initTex=0x%x)\n", GrasInterp,
           RbInterp, ProgId2, InitTex);
 
+  // 4. Verify A2D intermediate format and integer clear color encoding for RG16Uint targets.
+  AcAdreno::AcPm4Stream      UintPm4;
+  AcAdreno::AcRenderPassDesc UintRp;
+  UintRp.ColorGpuIova  = 0x100400000ULL;
+  UintRp.Width         = 64u;
+  UintRp.Height        = 64u;
+  UintRp.BytesPerRow   = 256u;
+  UintRp.ColorFormat   = AcAdreno::AcPixelFormat::RG16Uint;
+  UintRp.ClearColor    = true;
+  UintRp.ClearRgba[0]  = 100.0f;
+  UintRp.ClearRgba[1]  = 200.0f;
+  UintRp.ClearRgba[2]  = 0.0f;
+  UintRp.ClearRgba[3]  = 0.0f;
+  UintRp.ScratchTsIova = PoolBuf.GpuIova + 192ULL;
+  UintRp.Draws.push_back (FcDraw);
+
+  if (!AcAdreno::EmitSysmemRenderPass (UintPm4, Pool, UintRp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(RG16Uint): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> UintRegs;
+  if (!ValidatePm4Stream (UintPm4.Data (), UintPm4.Count (), &N4, &N7, &UintRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegGrasA2dBltCntl   = 0x8400u;
+  constexpr uint32_t kRegRbA2dBltCntl     = 0x8c00u;
+  constexpr uint32_t kRegRbA2dClearColor0 = 0x8c2cu;
+  constexpr uint32_t kRegRbA2dClearColor1 = 0x8c2du;
+  constexpr uint32_t kRegSpPsMrt0         = 0xa996u;
+  constexpr uint32_t kRegSpA2dOutputInfo  = 0xacc0u;
+  if ((UintRegs[kRegRbA2dBltCntl] != 0x06f04680u) || (UintRegs[kRegGrasA2dBltCntl] != 0x06f04680u) ||
+      (UintRegs[kRegSpA2dOutputInfo] != 0x0000f234u) || (UintRegs[kRegRbA2dClearColor0] != 100u) ||
+      (UintRegs[kRegRbA2dClearColor1] != 200u) || (UintRegs[kRegSpPsMrt0] != 0x00000246u)) {
+    fprintf (stderr,
+             "FAIL: RG16Uint A2D clear regs mismatch (rbBlt=0x%08x grasBlt=0x%08x spOut=0x%08x clr=%u/%u spMrt=0x%x)\n",
+             UintRegs[kRegRbA2dBltCntl], UintRegs[kRegGrasA2dBltCntl], UintRegs[kRegSpA2dOutputInfo],
+             UintRegs[kRegRbA2dClearColor0], UintRegs[kRegRbA2dClearColor1], UintRegs[kRegSpPsMrt0]);
+    return 1;
+  }
+
+  AcAdreno::AcPm4Stream      BlitPm4;
+  AcAdreno::AcBlit2DCopyDesc BlitDesc;
+  BlitDesc.SrcGpuIova     = 0x100400000ULL;
+  BlitDesc.SrcWidth       = 64u;
+  BlitDesc.SrcHeight      = 64u;
+  BlitDesc.SrcBytesPerRow = 256u;
+  BlitDesc.SrcFormat      = AcAdreno::AcPixelFormat::RG16Uint;
+  BlitDesc.DstGpuIova     = 0x100440000ULL;
+  BlitDesc.DstWidth       = 64u;
+  BlitDesc.DstHeight      = 64u;
+  BlitDesc.DstBytesPerRow = 256u;
+  BlitDesc.DstFormat      = AcAdreno::AcPixelFormat::RG16Uint;
+  BlitDesc.CopyWidth      = 64u;
+  BlitDesc.CopyHeight     = 64u;
+  BlitDesc.ScratchTsIova  = PoolBuf.GpuIova + 256ULL;
+  if (!AcAdreno::EmitA2dTextureCopy (BlitPm4, BlitDesc, &Err)) {
+    fprintf (stderr, "FAIL: EmitA2dTextureCopy(RG16Uint): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> BlitRegs;
+  if (!ValidatePm4Stream (BlitPm4.Data (), BlitPm4.Count (), &N4, &N7, &BlitRegs)) {
+    return 1;
+  }
+  if ((BlitRegs[kRegRbA2dBltCntl] != 0x06f04600u) || (BlitRegs[kRegGrasA2dBltCntl] != 0x06f04600u) ||
+      (BlitRegs[kRegSpA2dOutputInfo] != 0x0000f234u)) {
+    fprintf (stderr, "FAIL: RG16Uint A2D copy regs mismatch (rbBlt=0x%08x grasBlt=0x%08x spOut=0x%08x)\n",
+             BlitRegs[kRegRbA2dBltCntl], BlitRegs[kRegGrasA2dBltCntl], BlitRegs[kRegSpA2dOutputInfo]);
+    return 1;
+  }
+  printf ("PASS: RG16Uint A2D clear+copy PM4 regs validated (rbBlt=0x%08x spOut=0x%08x)\n", UintRegs[kRegRbA2dBltCntl],
+          UintRegs[kRegSpA2dOutputInfo]);
+
   // Verify SubmitIB mock path.
   AcAdreno::AcPoolSlice IbSlice;
   uint64_t              Fence = 0;

@@ -272,6 +272,77 @@ IsSrgbFormat (AcPixelFormat Fmt)
          (Fmt == AcPixelFormat::R8UnormSrgb) || (Fmt == AcPixelFormat::RG8UnormSrgb);
 }
 
+enum a6xx_2d_ifmt
+ToA6xx2dIfmt (enum a6xx_format Fmt, bool IsSrgb)
+{
+  if (IsSrgb) {
+    return R2D_UNORM8_SRGB;
+  }
+  switch (Fmt) {
+    case FMT6_32_UINT:
+    case FMT6_32_SINT:
+    case FMT6_32_32_UINT:
+    case FMT6_32_32_SINT:
+    case FMT6_32_32_32_32_UINT:
+    case FMT6_32_32_32_32_SINT:
+      return R2D_INT32;
+    case FMT6_16_UINT:
+    case FMT6_16_SINT:
+    case FMT6_16_16_UINT:
+    case FMT6_16_16_SINT:
+    case FMT6_16_16_16_16_UINT:
+    case FMT6_16_16_16_16_SINT:
+    case FMT6_10_10_10_2_UINT:
+      return R2D_INT16;
+    case FMT6_8_UINT:
+    case FMT6_8_SINT:
+    case FMT6_8_8_UINT:
+    case FMT6_8_8_SINT:
+    case FMT6_8_8_8_8_UINT:
+    case FMT6_8_8_8_8_SINT:
+    case FMT6_Z24_UNORM_S8_UINT:
+    case FMT6_Z24_UNORM_S8_UINT_AS_R8G8B8A8:
+      return R2D_INT8;
+    case FMT6_16_UNORM:
+    case FMT6_16_SNORM:
+    case FMT6_16_16_UNORM:
+    case FMT6_16_16_SNORM:
+    case FMT6_16_16_16_16_UNORM:
+    case FMT6_16_16_16_16_SNORM:
+    case FMT6_32_FLOAT:
+    case FMT6_32_32_FLOAT:
+    case FMT6_32_32_32_32_FLOAT:
+      return R2D_FLOAT32;
+    case FMT6_16_FLOAT:
+    case FMT6_16_16_FLOAT:
+    case FMT6_16_16_16_16_FLOAT:
+    case FMT6_11_11_10_FLOAT:
+    case FMT6_10_10_10_2_UNORM_DEST:
+      return R2D_FLOAT16;
+    default:
+      return R2D_UNORM8;
+  }
+}
+
+enum a6xx_sp_a2d_output_ifmt_type
+ToA6xxOutputIfmtType (AcPixelFormat Fmt)
+{
+  if (IsUintFormat (Fmt) || (Fmt == AcPixelFormat::Stencil8)) {
+    return OUTPUT_IFMT_2D_UINT;
+  }
+  if (IsSintFormat (Fmt)) {
+    return OUTPUT_IFMT_2D_SINT;
+  }
+  return OUTPUT_IFMT_2D_FLOAT;
+}
+
+bool
+IsA2dHalfFloatSrc (AcPixelFormat Fmt)
+{
+  return (Fmt == AcPixelFormat::R16Float) || (Fmt == AcPixelFormat::RG16Float) || (Fmt == AcPixelFormat::RGBA16Float) ||
+         (Fmt == AcPixelFormat::RG11B10Float);
+}
+
 enum a3xx_color_swap
 ToA6xxSwap (AcPixelFormat Fmt)
 {
@@ -646,6 +717,55 @@ EncodeA2dClearColor (AcPixelFormat Fmt, const float Rgba[4], uint32_t Out[4])
       for (uint32_t i = 0; i < 4u; ++i) {
         Out[i] = ToUnorm16 (Rgba[i]);
       }
+      break;
+    case AcPixelFormat::R8Uint:
+    case AcPixelFormat::RG8Uint:
+    case AcPixelFormat::RGBA8Uint:
+    case AcPixelFormat::Stencil8:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (std::lround (std::max (Rgba[i], 0.0f))) & 0xFFu;
+      }
+      break;
+    case AcPixelFormat::R8Sint:
+    case AcPixelFormat::RG8Sint:
+    case AcPixelFormat::RGBA8Sint:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (static_cast<int32_t> (std::lround (Rgba[i]))) & 0xFFu;
+      }
+      break;
+    case AcPixelFormat::R16Uint:
+    case AcPixelFormat::RG16Uint:
+    case AcPixelFormat::RGBA16Uint:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (std::lround (std::max (Rgba[i], 0.0f))) & 0xFFFFu;
+      }
+      break;
+    case AcPixelFormat::R16Sint:
+    case AcPixelFormat::RG16Sint:
+    case AcPixelFormat::RGBA16Sint:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (static_cast<int32_t> (std::lround (Rgba[i]))) & 0xFFFFu;
+      }
+      break;
+    case AcPixelFormat::R32Uint:
+    case AcPixelFormat::RG32Uint:
+    case AcPixelFormat::RGBA32Uint:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (std::max (Rgba[i], 0.0f));
+      }
+      break;
+    case AcPixelFormat::R32Sint:
+    case AcPixelFormat::RG32Sint:
+    case AcPixelFormat::RGBA32Sint:
+      for (uint32_t i = 0; i < 4u; ++i) {
+        Out[i] = static_cast<uint32_t> (static_cast<int32_t> (Rgba[i]));
+      }
+      break;
+    case AcPixelFormat::RGB10A2Uint:
+      Out[0] = static_cast<uint32_t> (std::lround (std::max (Rgba[0], 0.0f))) & 0x3FFu;
+      Out[1] = static_cast<uint32_t> (std::lround (std::max (Rgba[1], 0.0f))) & 0x3FFu;
+      Out[2] = static_cast<uint32_t> (std::lround (std::max (Rgba[2], 0.0f))) & 0x3FFu;
+      Out[3] = static_cast<uint32_t> (std::lround (std::max (Rgba[3], 0.0f))) & 0x3u;
       break;
     case AcPixelFormat::A8Unorm: {
       uint32_t A = ToUnorm8 (Rgba[3]);
@@ -1499,15 +1619,19 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitSetMarker (RM6_BLIT2DSCALE);
 
     auto EmitA2dSolidFill = [&] (uint64_t DstIova, uint32_t DstPitch, uint32_t W, uint32_t H, enum a6xx_format Fmt,
-                                 enum a3xx_color_swap Swap, const uint32_t ClearDw[4]) {
-      uint32_t A2dBltCntl =
-        A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR | A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (Fmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
+                                 enum a3xx_color_swap Swap, enum a6xx_sp_a2d_output_ifmt_type OutIfmtType, bool IsSrgb,
+                                 const uint32_t ClearDw[4]) {
+      enum a6xx_2d_ifmt Ifmt       = ToA6xx2dIfmt (Fmt, IsSrgb);
+      uint32_t          A2dBltCntl = A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR | A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (Fmt) |
+                                     A6XX_RB_A2D_BLT_CNTL_MASK (0xFu) | A6XX_RB_A2D_BLT_CNTL_IFMT (Ifmt);
+      enum a6xx_format  SpFmt      = (Fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_16_16_16_16_FLOAT : Fmt;
       Cs.Pkt4 (REG_A6XX_RB_A2D_BLT_CNTL, 2u);
       Cs.Emit (A2dBltCntl);
       Cs.Emit (0u); // REG_A6XX_RB_A2D_PIXEL_CNTL
       Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, A2dBltCntl);
       Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
-                  A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (Fmt) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
+                  A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE (OutIfmtType) | A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (SpFmt) |
+                    (IsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
       Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (Fmt) |
                                                       A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
                                                       A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (Swap));
@@ -1536,14 +1660,15 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       uint32_t ClearDw[4] = {};
       EncodeA2dClearColor (Rt.Format, Rt.ClearRgba, ClearDw);
       EmitA2dSolidFill (Rt.GpuIova, Rt.BytesPerRow, Rt.Width, Rt.Height, ToA6xxFormat (Rt.Format),
-                        ToA6xxSwap (Rt.Format), ClearDw);
+                        ToA6xxSwap (Rt.Format), ToA6xxOutputIfmtType (Rt.Format), IsSrgbFormat (Rt.Format), ClearDw);
     }
 
     if (HasDepth && Pass.ClearDepth) {
       uint32_t ClearDw[4] = {};
       if (Pass.DepthFormat == AcPixelFormat::Depth32Float) {
         ClearDw[0] = FloatToU32 (Pass.ClearDepthVal);
-        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_32_FLOAT, WZYX, ClearDw);
+        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_32_FLOAT, WZYX,
+                          OUTPUT_IFMT_2D_FLOAT, false, ClearDw);
       } else {
         float    Clamped = std::min (std::max (Pass.ClearDepthVal, 0.0f), 1.0f);
         uint32_t Z24     = static_cast<uint32_t> (std::lround (Clamped * 16777215.0f)) & 0xFFFFFFu;
@@ -1552,13 +1677,15 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         ClearDw[1]       = (Packed >> 8) & 0xFFu;
         ClearDw[2]       = (Packed >> 16) & 0xFFu;
         ClearDw[3]       = (Packed >> 24) & 0xFFu;
-        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX, ClearDw);
+        EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX,
+                          OUTPUT_IFMT_2D_FLOAT, false, ClearDw);
       }
     }
 
     if (HasStencil && Pass.ClearStencil) {
       uint32_t ClearDw[4] = {Pass.ClearStencilVal, 0u, 0u, 0u};
-      EmitA2dSolidFill (Pass.StencilGpuIova, StencilPitch, Pass.Width, Pass.Height, FMT6_8_UINT, WZYX, ClearDw);
+      EmitA2dSolidFill (Pass.StencilGpuIova, StencilPitch, Pass.Width, Pass.Height, FMT6_8_UINT, WZYX,
+                        OUTPUT_IFMT_2D_UINT, false, ClearDw);
     }
 
     Cs.EmitWaitForIdle ();
@@ -2351,15 +2478,22 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
                                       A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
                                       A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
 
-  enum a6xx_format DstFmt  = ToA6xxFormat (Desc.DstFormat);
-  enum a6xx_format SrcFmt  = ToA6xxFormat (Desc.SrcFormat);
-  uint32_t         BltCntl = A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (DstFmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu);
+  enum a6xx_format  DstFmt    = ToA6xxFormat (Desc.DstFormat);
+  enum a6xx_format  SrcFmt    = ToA6xxFormat (Desc.SrcFormat);
+  bool              DstIsSrgb = IsSrgbFormat (Desc.DstFormat);
+  enum a6xx_2d_ifmt DstIfmt   = ToA6xx2dIfmt (DstFmt, DstIsSrgb);
+  enum a6xx_format  SpDstFmt  = (DstFmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_16_16_16_16_FLOAT : DstFmt;
+  uint32_t          BltCntl =
+    A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (DstFmt) | A6XX_RB_A2D_BLT_CNTL_MASK (0xFu) | A6XX_RB_A2D_BLT_CNTL_IFMT (DstIfmt);
   Cs.Pkt4 (REG_A6XX_RB_A2D_BLT_CNTL, 2u);
   Cs.Emit (BltCntl);
   Cs.Emit (0u); // REG_A6XX_RB_A2D_PIXEL_CNTL (no blending)
   Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, BltCntl);
   Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
-              A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (DstFmt) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
+              (IsA2dHalfFloatSrc (Desc.SrcFormat) ? A6XX_SP_A2D_OUTPUT_INFO_HALF_PRECISION : 0u) |
+                A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE (ToA6xxOutputIfmtType (Desc.DstFormat)) |
+                A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (SpDstFmt) | (DstIsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) |
+                A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
 
   Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO,
               A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (DstFmt) |
