@@ -10,6 +10,7 @@
 // ============================================================================
 
 @implementation AcAdrenoMetalComputePipelineState {
+  AcAdrenoMetalDevice                        *_device;
   std::shared_ptr<AcAdreno::AcCompiledShader> _compiledShader;
 }
 
@@ -28,6 +29,7 @@
   if (self == nil) {
     return nil;
   }
+  _device = device;
 
   AcAdreno::AcCompileOptions Opts;
   Opts.AirOptions.VariableWorkgroupSize = true;
@@ -68,6 +70,68 @@
   return _compiledShader ? static_cast<NSUInteger> (_compiledShader->SharedMemBytes) : 0u;
 }
 
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name
+{
+  (void)name;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithAdditionalBinaryFunctions:
+                                 (NSArray<id<MTLFunction>> *)functions
+                                                                              error:(NSError **)error
+{
+  if ((functions == nil) || (functions.count == 0u)) {
+    return self;
+  }
+  if (error != nullptr) {
+    *error = AcAdreno::AcMakeMetalError (4, "Additional binary functions are not supported");
+  }
+  return nil;
+}
+
+- (id<MTLComputePipelineState>)
+  newComputePipelineStateWithAdditionalBinaryFunctions:(NSArray<id<MTLFunction>> *)functions
+                                       resourceIndices:(NSArray<NSNumber *> *)resourceIndices
+                                                 error:(NSError **)error
+{
+  (void)resourceIndices;
+  return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:error];
+}
+
+- (id<MTLComputePipelineState>)newComputePipelineStateWithBinaryFunctions:(NSArray *)functions error:(NSError **)error
+{
+  return [self newComputePipelineStateWithAdditionalBinaryFunctions:functions error:error];
+}
+
+- (id)functionReflectionWithFunctionDescriptor:(id)descriptor
+{
+  (void)descriptor;
+  return nil;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -99,6 +163,7 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
 } // namespace
 
 @implementation AcAdrenoMetalRenderPipelineState {
+  AcAdrenoMetalDevice                        *_device;
   std::shared_ptr<AcAdreno::AcCompiledShader> _vertexShader;
   std::shared_ptr<AcAdreno::AcCompiledShader> _fragmentShader;
   BOOL                                        _blendEnable;
@@ -124,6 +189,7 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
   if (self == nil) {
     return nil;
   }
+  _device = device;
 
   AcAdreno::AcCompileOptions VsOpts;
   MTLLinkedFunctions        *VsLinked =
@@ -246,6 +312,116 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
 - (const std::vector<AcAdreno::AcVertexLayoutDesc> &)vertexLayouts
 {
   return _vertexLayouts;
+}
+
+- (id<MTLFunctionHandle>)vertexFunctionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)fragmentFunctionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)tileFunctionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)objectFunctionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)meshFunctionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithName:(NSString *)name stage:(MTLRenderStages)stage
+{
+  (void)name;
+  (void)stage;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithBinaryFunction:(id)function stage:(MTLRenderStages)stage
+{
+  (void)function;
+  (void)stage;
+  return nil;
+}
+
+- (id<MTLRenderPipelineState>)
+  newRenderPipelineStateWithAdditionalBinaryFunctions:(NSArray *)vertexAdditionalBinaryFunctions
+                    fragmentAdditionalBinaryFunctions:(NSArray *)fragmentAdditionalBinaryFunctions
+                                                error:(NSError **)error
+{
+  if (((vertexAdditionalBinaryFunctions == nil) || (vertexAdditionalBinaryFunctions.count == 0u)) &&
+      ((fragmentAdditionalBinaryFunctions == nil) || (fragmentAdditionalBinaryFunctions.count == 0u))) {
+    return self;
+  }
+  if (error != nullptr) {
+    *error = AcAdreno::AcMakeMetalError (4, "Additional binary functions are not supported");
+  }
+  return nil;
+}
+
+- (id<MTLRenderPipelineState>)newTileRenderPipelineStateWithAdditionalBinaryFunctions:(NSArray *)functions
+                                                                                error:(NSError **)error
+{
+  if ((functions == nil) || (functions.count == 0u)) {
+    return self;
+  }
+  if (error != nullptr) {
+    *error = AcAdreno::AcMakeMetalError (4, "Additional tile binary functions are not supported");
+  }
+  return nil;
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithBinaryFunctions:(id)additionalBinaryFunctions
+                                                                  error:(NSError **)error
+{
+  (void)additionalBinaryFunctions;
+  if (error != nullptr) {
+    *error = AcAdreno::AcMakeMetalError (4, "Additional binary functions are not supported");
+  }
+  return nil;
+}
+
+- (MTLRenderPipelineDescriptor *)newRenderPipelineDescriptorForSpecialization
+{
+  return nil;
+}
+
+- (id)functionReflectionWithFunctionDescriptor:(id)descriptor stage:(MTLRenderStages)stage
+{
+  (void)descriptor;
+  (void)stage;
+  return nil;
+}
+
+- (id)reflectionForFunctionDescriptor:(id)descriptor
+{
+  (void)descriptor;
+  return nil;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
 }
 
 @end

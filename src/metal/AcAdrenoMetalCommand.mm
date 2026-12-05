@@ -483,6 +483,28 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   }
 }
 
+- (void)addResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)addResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
+}
+
+- (void)removeResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)removeResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
 {
   NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
@@ -700,6 +722,29 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
 - (void)addPurgedHeap:(id<MTLHeap>)heap
 {
   (void)heap;
+}
+
+- (void)commitWithDeadline:(uint64_t)deadline
+{
+  (void)deadline;
+  [self commit];
+}
+
+- (void)setResponsibleTaskIDs:(const uint32_t *)taskIDs count:(unsigned int)count
+{
+  (void)taskIDs;
+  (void)count;
+}
+
+- (void)useResidencySet:(id)residencySet
+{
+  (void)residencySet;
+}
+
+- (void)useResidencySets:(const id __unsafe_unretained *)residencySets count:(NSUInteger)count
+{
+  (void)residencySets;
+  (void)count;
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector

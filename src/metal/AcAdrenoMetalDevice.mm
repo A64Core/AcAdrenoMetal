@@ -1241,6 +1241,34 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   return NO;
 }
 
+- (BOOL)supportsPlacementSparse
+{
+  return NO;
+}
+
+- (void)endCollectingPipelineDescriptors
+{
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function
+{
+  (void)function;
+  return nil;
+}
+
+- (id<MTLFunctionHandle>)functionHandleWithFunction:(id<MTLFunction>)function resourceIndex:(NSUInteger)resourceIndex
+{
+  (void)function;
+  (void)resourceIndex;
+  return nil;
+}
+
+- (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor
+{
+  (void)descriptor;
+  return nil;
+}
+
 - (BOOL)supportsSampleCount:(NSUInteger)sampleCount
 {
   return (sampleCount == 1u);

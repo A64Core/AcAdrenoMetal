@@ -296,6 +296,27 @@
   return [self newTextureWithDescriptor:descriptor offset:offset bytesPerRow:bytesPerRow];
 }
 
+- (NSUInteger)bufferOffset
+{
+  return 0u;
+}
+
+- (NSUInteger)sparseBufferTier
+{
+  return 0u;
+}
+
+- (NSUInteger)sparseTextureTier
+{
+  return 0u;
+}
+
+- (id<MTLTexture>)newTextureViewWithDescriptor:(id)descriptor
+{
+  (void)descriptor;
+  return nil;
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
 {
   NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
@@ -1013,6 +1034,49 @@
                                                   swizzle:swizzle];
 }
 
+- (id<MTLTexture>)newTextureViewWithDescriptor:(id)descriptor
+{
+  if (descriptor == nil) {
+    return nil;
+  }
+  MTLPixelFormat            Fmt    = _pixelFormat;
+  MTLTextureType            Type   = _textureType;
+  NSRange                   Levels = NSMakeRange (0u, _mipmapLevelCount);
+  NSRange                   Slices = NSMakeRange (0u, _arrayLength);
+  MTLTextureSwizzleChannels Swiz   = _swizzle;
+  if ([descriptor respondsToSelector:@selector (pixelFormat)]) {
+    Fmt = reinterpret_cast<MTLPixelFormat (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (pixelFormat));
+  }
+  if ([descriptor respondsToSelector:@selector (textureType)]) {
+    Type = reinterpret_cast<MTLTextureType (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (textureType));
+  }
+  if ([descriptor respondsToSelector:@selector (levelRange)]) {
+    Levels = reinterpret_cast<NSRange (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (levelRange));
+  }
+  if ([descriptor respondsToSelector:@selector (sliceRange)]) {
+    Slices = reinterpret_cast<NSRange (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (sliceRange));
+  }
+  if ([descriptor respondsToSelector:@selector (swizzle)]) {
+    Swiz = reinterpret_cast<MTLTextureSwizzleChannels (*) (id, SEL)> (objc_msgSend) (descriptor, @selector (swizzle));
+  }
+  return [[AcAdrenoMetalTexture alloc] initViewWithParent:self
+                                              pixelFormat:Fmt
+                                              textureType:Type
+                                                   levels:Levels
+                                                   slices:Slices
+                                                  swizzle:Swiz];
+}
+
+- (NSUInteger)sparseBufferTier
+{
+  return 0u;
+}
+
+- (NSUInteger)sparseTextureTier
+{
+  return 0u;
+}
+
 - (MTLSharedTextureHandle *)newSharedTextureHandle
 {
   return nil;
@@ -1170,6 +1234,7 @@
 // ============================================================================
 
 @implementation AcAdrenoMetalSamplerState {
+  AcAdrenoMetalDevice       *_device;
   AcAdreno::AcAirSamplerDesc _samplerDesc;
 }
 
@@ -1179,6 +1244,7 @@
   if (self == nil) {
     return nil;
   }
+  _device      = device;
   _samplerDesc = AcAdreno::AcSamplerDescFromMtl (descriptor);
   return self;
 }
@@ -1188,6 +1254,17 @@
   return _samplerDesc;
 }
 
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
+}
+
 @end
 
 // ============================================================================
@@ -1195,6 +1272,7 @@
 // ============================================================================
 
 @implementation AcAdrenoMetalDepthStencilState {
+  AcAdrenoMetalDevice         *_device;
   MTLCompareFunction           _depthCompareFunction;
   BOOL                         _depthWriteEnabled;
   AcAdreno::AcDepthStencilDesc _depthStencilDesc;
@@ -1206,6 +1284,7 @@
   if (self == nil) {
     return nil;
   }
+  _device                            = device;
   _depthCompareFunction              = descriptor.depthCompareFunction;
   _depthWriteEnabled                 = descriptor.depthWriteEnabled;
   _depthStencilDesc.DepthCompare     = AcAdreno::AcCompareFuncFromMtl (_depthCompareFunction);
@@ -1245,6 +1324,33 @@
 - (const AcAdreno::AcDepthStencilDesc &)depthStencilDesc
 {
   return _depthStencilDesc;
+}
+
+- (uint64_t)uniqueIdentifier
+{
+  return reinterpret_cast<uint64_t> ((__bridge void *)self);
+}
+
+- (MTLResourceID)gpuResourceID
+{
+  MTLResourceID Id = {reinterpret_cast<uint64_t> ((__bridge void *)self)};
+  return Id;
+}
+
+- (uint64_t)resourceIndex
+{
+  return 0ULL;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
 }
 
 @end
