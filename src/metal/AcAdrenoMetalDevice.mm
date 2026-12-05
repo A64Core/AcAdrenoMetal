@@ -851,6 +851,11 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   return 1024u * 1024u * 1024u;
 }
 
+- (NSUInteger)dedicatedMemorySize
+{
+  return 1024u * 1024u * 1024u;
+}
+
 - (uint64_t)sharedTimestamp
 {
   return mach_continuous_time ();
@@ -1221,6 +1226,40 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 {
   (void)field;
   return [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor iosurface:iosurface plane:plane];
+}
+
+- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)pointer
+                                          length:(NSUInteger)length
+                                     deallocator:(void (^) (void *pointer, NSUInteger length))deallocator
+                                      descriptor:(MTLTextureDescriptor *)descriptor
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+{
+  AcAdrenoMetalTexture *Tex = [[AcAdrenoMetalTexture alloc] initWithDevice:self descriptor:descriptor];
+  if ((Tex != nil) && (pointer != nullptr) && (offset < length)) {
+    const auto *SrcBytes = static_cast<const uint8_t *> (pointer) + offset;
+    NSUInteger  Stride   = (bytesPerRow > 0u) ? bytesPerRow : Tex.bytesPerRow;
+    MTLRegion   Region   = MTLRegionMake2D (0u, 0u, Tex.width, Tex.height);
+    [Tex replaceRegion:Region mipmapLevel:0u withBytes:SrcBytes bytesPerRow:Stride];
+  }
+  if ((Tex != nil) && (deallocator != nil)) {
+    deallocator (pointer, length);
+  }
+  return Tex;
+}
+
+- (id<MTLTexture>)newTiledTextureWithBytesNoCopy:(void *)pointer
+                                          length:(NSUInteger)length
+                                      descriptor:(MTLTextureDescriptor *)descriptor
+                                          offset:(NSUInteger)offset
+                                     bytesPerRow:(NSUInteger)bytesPerRow
+{
+  return [self newTiledTextureWithBytesNoCopy:pointer
+                                       length:length
+                                  deallocator:nil
+                                   descriptor:descriptor
+                                       offset:offset
+                                  bytesPerRow:bytesPerRow];
 }
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor

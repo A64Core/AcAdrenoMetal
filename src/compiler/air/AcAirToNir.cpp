@@ -2240,6 +2240,74 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
       AcNirVal::FromDef (nir_fmin (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
   }
+  if (DotBase == "fmax3") {
+    nir_def *A     = GetDef (Call.getArgOperand (0));
+    nir_def *B     = GetDef (Call.getArgOperand (1));
+    nir_def *C     = GetDef (Call.getArgOperand (2));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmax (&mB, nir_fmax (&mB, A, B), C));
+    return true;
+  }
+  if (DotBase == "fmin3") {
+    nir_def *A     = GetDef (Call.getArgOperand (0));
+    nir_def *B     = GetDef (Call.getArgOperand (1));
+    nir_def *C     = GetDef (Call.getArgOperand (2));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmin (&mB, nir_fmin (&mB, A, B), C));
+    return true;
+  }
+  if (DotBase == "fmedian3") {
+    nir_def *A     = GetDef (Call.getArgOperand (0));
+    nir_def *B     = GetDef (Call.getArgOperand (1));
+    nir_def *C     = GetDef (Call.getArgOperand (2));
+    nir_def *Lo    = nir_fmin (&mB, A, B);
+    nir_def *Hi    = nir_fmax (&mB, A, B);
+    mValues[&Call] = AcNirVal::FromDef (nir_fmax (&mB, Lo, nir_fmin (&mB, Hi, C)));
+    return true;
+  }
+  if (DotBase == "max3") {
+    nir_def *A = GetDef (Call.getArgOperand (0));
+    nir_def *B = GetDef (Call.getArgOperand (1));
+    nir_def *C = GetDef (Call.getArgOperand (2));
+    if (Op.contains (".s.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_imax (&mB, nir_imax (&mB, A, B), C));
+    } else if (Op.contains (".u.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_umax (&mB, nir_umax (&mB, A, B), C));
+    } else {
+      mValues[&Call] = AcNirVal::FromDef (nir_fmax (&mB, nir_fmax (&mB, A, B), C));
+    }
+    return true;
+  }
+  if (DotBase == "min3") {
+    nir_def *A = GetDef (Call.getArgOperand (0));
+    nir_def *B = GetDef (Call.getArgOperand (1));
+    nir_def *C = GetDef (Call.getArgOperand (2));
+    if (Op.contains (".s.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_imin (&mB, nir_imin (&mB, A, B), C));
+    } else if (Op.contains (".u.")) {
+      mValues[&Call] = AcNirVal::FromDef (nir_umin (&mB, nir_umin (&mB, A, B), C));
+    } else {
+      mValues[&Call] = AcNirVal::FromDef (nir_fmin (&mB, nir_fmin (&mB, A, B), C));
+    }
+    return true;
+  }
+  if (DotBase == "median3") {
+    nir_def *A = GetDef (Call.getArgOperand (0));
+    nir_def *B = GetDef (Call.getArgOperand (1));
+    nir_def *C = GetDef (Call.getArgOperand (2));
+    if (Op.contains (".s.")) {
+      nir_def *Lo    = nir_imin (&mB, A, B);
+      nir_def *Hi    = nir_imax (&mB, A, B);
+      mValues[&Call] = AcNirVal::FromDef (nir_imax (&mB, Lo, nir_imin (&mB, Hi, C)));
+    } else if (Op.contains (".u.")) {
+      nir_def *Lo    = nir_umin (&mB, A, B);
+      nir_def *Hi    = nir_umax (&mB, A, B);
+      mValues[&Call] = AcNirVal::FromDef (nir_umax (&mB, Lo, nir_umin (&mB, Hi, C)));
+    } else {
+      nir_def *Lo    = nir_fmin (&mB, A, B);
+      nir_def *Hi    = nir_fmax (&mB, A, B);
+      mValues[&Call] = AcNirVal::FromDef (nir_fmax (&mB, Lo, nir_fmin (&mB, Hi, C)));
+    }
+    return true;
+  }
   if (DotBase == "clamp") {
     nir_def *X  = GetDef (Call.getArgOperand (0));
     nir_def *Lo = GetDef (Call.getArgOperand (1));
@@ -2288,21 +2356,70 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     mValues[&Call] = AcNirVal::FromDef (nir_fdiv (&mB, nir_fsin (&mB, X), nir_fcos (&mB, X)));
     return true;
   }
+  if (DotBase == "tanpi") {
+    nir_def *Px    = nir_fmul_imm (&mB, GetDef (Call.getArgOperand (0)), kPi);
+    mValues[&Call] = AcNirVal::FromDef (nir_fdiv (&mB, nir_fsin (&mB, Px), nir_fcos (&mB, Px)));
+    return true;
+  }
   if (DotBase == "asin") {
     mValues[&Call] = AcNirVal::FromDef (EmitAsinApprox (GetDef (Call.getArgOperand (0))));
+    return true;
+  }
+  if (DotBase == "asinpi") {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_fmul_imm (&mB, EmitAsinApprox (GetDef (Call.getArgOperand (0))), 1.0 / kPi));
     return true;
   }
   if (DotBase == "acos") {
     mValues[&Call] = AcNirVal::FromDef (EmitAcosApprox (GetDef (Call.getArgOperand (0))));
     return true;
   }
+  if (DotBase == "acospi") {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_fmul_imm (&mB, EmitAcosApprox (GetDef (Call.getArgOperand (0))), 1.0 / kPi));
+    return true;
+  }
   if (DotBase == "atan") {
     mValues[&Call] = AcNirVal::FromDef (EmitAtanApprox (GetDef (Call.getArgOperand (0))));
+    return true;
+  }
+  if (DotBase == "atanpi") {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_fmul_imm (&mB, EmitAtanApprox (GetDef (Call.getArgOperand (0))), 1.0 / kPi));
     return true;
   }
   if (DotBase == "atan2") {
     mValues[&Call] =
       AcNirVal::FromDef (EmitAtan2Approx (GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
+    return true;
+  }
+  if (DotBase == "atan2pi") {
+    nir_def *Ang   = EmitAtan2Approx (GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1)));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul_imm (&mB, Ang, 1.0 / kPi));
+    return true;
+  }
+  if (DotBase == "sinh") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *Ep    = nir_fexp2 (&mB, nir_fmul_imm (&mB, X, kLog2E));
+    nir_def *En    = nir_fexp2 (&mB, nir_fmul_imm (&mB, nir_fneg (&mB, X), kLog2E));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul_imm (&mB, nir_fsub (&mB, Ep, En), 0.5));
+    return true;
+  }
+  if (DotBase == "cosh") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *Ep    = nir_fexp2 (&mB, nir_fmul_imm (&mB, X, kLog2E));
+    nir_def *En    = nir_fexp2 (&mB, nir_fmul_imm (&mB, nir_fneg (&mB, X), kLog2E));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul_imm (&mB, nir_fadd (&mB, Ep, En), 0.5));
+    return true;
+  }
+  if (DotBase == "tanh") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *Lo    = nir_imm_floatN_t (&mB, -10.0, X->bit_size);
+    nir_def *Hi    = nir_imm_floatN_t (&mB, 10.0, X->bit_size);
+    nir_def *Clmp  = nir_fmin (&mB, nir_fmax (&mB, X, Lo), Hi);
+    nir_def *E2x   = nir_fexp2 (&mB, nir_fmul_imm (&mB, Clmp, 2.0 * kLog2E));
+    nir_def *One   = nir_imm_floatN_t (&mB, 1.0, X->bit_size);
+    mValues[&Call] = AcNirVal::FromDef (nir_fdiv (&mB, nir_fsub (&mB, E2x, One), nir_fadd (&mB, E2x, One)));
     return true;
   }
   if (DotBase == "exp") {
@@ -2314,6 +2431,11 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     mValues[&Call] = AcNirVal::FromDef (nir_fexp2 (&mB, GetDef (Call.getArgOperand (0))));
     return true;
   }
+  if (DotBase == "exp10") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    mValues[&Call] = AcNirVal::FromDef (nir_fexp2 (&mB, nir_fmul_imm (&mB, X, 3.3219280948873623)));
+    return true;
+  }
   if (DotBase == "log") {
     nir_def *X     = GetDef (Call.getArgOperand (0));
     mValues[&Call] = AcNirVal::FromDef (nir_fmul_imm (&mB, nir_flog2 (&mB, X), kLn2));
@@ -2323,9 +2445,26 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     mValues[&Call] = AcNirVal::FromDef (nir_flog2 (&mB, GetDef (Call.getArgOperand (0))));
     return true;
   }
+  if (DotBase == "log10") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul_imm (&mB, nir_flog2 (&mB, X), 0.3010299956639812));
+    return true;
+  }
   if ((DotBase == "pow") || (DotBase == "powr")) {
     mValues[&Call] =
       AcNirVal::FromDef (nir_fpow (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
+    return true;
+  }
+  if (DotBase == "pown") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    nir_def *N     = nir_i2fN (&mB, GetDef (Call.getArgOperand (1)), X->bit_size);
+    mValues[&Call] = AcNirVal::FromDef (nir_fpow (&mB, X, N));
+    return true;
+  }
+  if (DotBase == "fdim") {
+    nir_def *A     = GetDef (Call.getArgOperand (0));
+    nir_def *B     = GetDef (Call.getArgOperand (1));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmax (&mB, nir_fsub (&mB, A, B), nir_imm_floatN_t (&mB, 0.0, A->bit_size)));
     return true;
   }
   if (DotBase == "ldexp") {
@@ -2358,14 +2497,55 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     mValues[&Call] = AcNirVal::FromDef (nir_ftrunc (&mB, GetDef (Call.getArgOperand (0))));
     return true;
   }
-  if ((DotBase == "rint") || (DotBase == "round") || (DotBase == "roundeven")) {
+  if ((DotBase == "rint") || (DotBase == "round") || (DotBase == "roundeven") || (DotBase == "nearbyint")) {
     mValues[&Call] = AcNirVal::FromDef (nir_fround_even (&mB, GetDef (Call.getArgOperand (0))));
     return true;
   }
-  if ((DotBase == "fma") || (DotBase == "fmuladd")) {
+  if ((DotBase == "fma") || (DotBase == "fmuladd") || (DotBase == "mad")) {
     mValues[&Call] = AcNirVal::FromDef (
       nir_fadd (&mB, nir_fmul (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))),
                 GetDef (Call.getArgOperand (2))));
+    return true;
+  }
+  if (DotBase == "step") {
+    nir_def *Edge  = GetDef (Call.getArgOperand (0));
+    nir_def *X     = GetDef (Call.getArgOperand (1));
+    nir_def *Zero  = nir_imm_floatN_t (&mB, 0.0, X->bit_size);
+    nir_def *One   = nir_imm_floatN_t (&mB, 1.0, X->bit_size);
+    mValues[&Call] = AcNirVal::FromDef (nir_bcsel (&mB, nir_flt (&mB, X, Edge), Zero, One));
+    return true;
+  }
+  if (DotBase == "smoothstep") {
+    nir_def *E0    = GetDef (Call.getArgOperand (0));
+    nir_def *E1    = GetDef (Call.getArgOperand (1));
+    nir_def *X     = GetDef (Call.getArgOperand (2));
+    nir_def *T     = nir_fsat (&mB, nir_fdiv (&mB, nir_fsub (&mB, X, E0), nir_fsub (&mB, E1, E0)));
+    nir_def *Three = nir_imm_floatN_t (&mB, 3.0, X->bit_size);
+    nir_def *Two   = nir_imm_floatN_t (&mB, 2.0, X->bit_size);
+    nir_def *Poly  = nir_fsub (&mB, Three, nir_fmul (&mB, Two, T));
+    mValues[&Call] = AcNirVal::FromDef (nir_fmul (&mB, nir_fmul (&mB, T, T), Poly));
+    return true;
+  }
+  if (DotBase == "isnan") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    mValues[&Call] = AcNirVal::FromDef (nir_fneu (&mB, X, X));
+    return true;
+  }
+  if (DotBase == "isinf") {
+    nir_def *X     = nir_fabs (&mB, GetDef (Call.getArgOperand (0)));
+    nir_def *Inf   = nir_imm_floatN_t (&mB, INFINITY, X->bit_size);
+    mValues[&Call] = AcNirVal::FromDef (nir_feq (&mB, X, Inf));
+    return true;
+  }
+  if (DotBase == "isfinite") {
+    nir_def *X     = nir_fabs (&mB, GetDef (Call.getArgOperand (0)));
+    nir_def *Inf   = nir_imm_floatN_t (&mB, INFINITY, X->bit_size);
+    mValues[&Call] = AcNirVal::FromDef (nir_flt (&mB, X, Inf));
+    return true;
+  }
+  if (DotBase == "signbit") {
+    nir_def *X     = GetDef (Call.getArgOperand (0));
+    mValues[&Call] = AcNirVal::FromDef (nir_ilt_imm (&mB, X, 0));
     return true;
   }
   if (DotBase == "mix") {
