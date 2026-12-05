@@ -199,5 +199,39 @@ if(APPLE)
       "-framework Metal"
       "-framework IOSurface"
     )
+
+    set(CTS_METAL_SRC "${CMAKE_SOURCE_DIR}/tests/cts_shaders.metal")
+    set(CTS_AIR_OUT "${CMAKE_BINARY_DIR}/cts_shaders.air")
+    set(CTS_METALLIB_OUT "${CMAKE_BINARY_DIR}/cts_shaders.metallib")
+    set(CTS_METALLIB_HDR "${CMAKE_BINARY_DIR}/cts_metallib_data.h")
+
+    add_custom_command(
+      OUTPUT "${CTS_METALLIB_HDR}"
+      COMMAND xcrun -sdk macosx metal -c "${CTS_METAL_SRC}" -o "${CTS_AIR_OUT}"
+      COMMAND xcrun -sdk macosx metallib "${CTS_AIR_OUT}" -o "${CTS_METALLIB_OUT}"
+      COMMAND python3 -c "import sys; d=open(sys.argv[1],'rb').read(); open(sys.argv[2],'w').write('static const unsigned char kCtsMetallibData[] = {' + ','.join(str(b) for b in d) + '};\n')" "${CTS_METALLIB_OUT}" "${CTS_METALLIB_HDR}"
+      DEPENDS "${CTS_METAL_SRC}"
+      COMMENT "Compiling cts_shaders.metal to embedded AIR metallib"
+      VERBATIM
+    )
+
+    add_executable(ac_metal_cts
+      tests/ac_metal_cts.mm
+      "${CTS_METALLIB_HDR}"
+    )
+    target_include_directories(ac_metal_cts PRIVATE "${CMAKE_BINARY_DIR}")
+    target_compile_options(ac_metal_cts PRIVATE
+      -fobjc-arc
+      -Wno-deprecated-declarations
+      -Wno-protocol
+      -Wno-objc-protocol-property-synthesis
+    )
+    target_link_libraries(ac_metal_cts PRIVATE
+      "-framework Foundation"
+      "-framework Metal"
+      "-framework IOSurface"
+      "-framework CoreImage"
+      "-framework CoreGraphics"
+    )
   endif()
 endif()

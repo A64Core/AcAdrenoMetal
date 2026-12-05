@@ -95,7 +95,7 @@ build-arm64e: llvm-arm64e
 		-DCMAKE_OSX_ARCHITECTURES=arm64e \
 		-DCMAKE_OSX_SYSROOT="$(SDK_PATH)" \
 		-DLLVM_DIR="$(CURDIR)/$(LLVM_ARM64E_PREFIX)/lib/cmake/llvm"
-	ninja -C "$(BUILD_ARM64E)" AcAdrenoMetal metal_api_smoke
+	ninja -C "$(BUILD_ARM64E)" AcAdrenoMetal metal_api_smoke ac_metal_cts
 
 bundle: build-arm64 build-arm64e
 	rm -rf "$(DIST_DIR)"
@@ -109,17 +109,25 @@ bundle: build-arm64 build-arm64e
 		"$(BUILD_ARM64)/metal_api_smoke" \
 		"$(BUILD_ARM64E)/metal_api_smoke" \
 		-output "$(DIST_DIR)/metal_api_smoke"
+	lipo -create \
+		"$(BUILD_ARM64)/ac_metal_cts" \
+		"$(BUILD_ARM64E)/ac_metal_cts" \
+		-output "$(DIST_DIR)/ac_metal_cts"
 	cp "$(BUILD_ARM64)/adreno_hw_smoke" "$(DIST_DIR)/adreno_hw_smoke"
 	strip -x "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
 	strip -x "$(DIST_DIR)/metal_api_smoke"
+	strip -x "$(DIST_DIR)/ac_metal_cts"
 	strip -x "$(DIST_DIR)/adreno_hw_smoke"
 	codesign --force --sign - "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
 	codesign --force --sign - "$(DIST_DIR)/metal_api_smoke"
+	codesign --force --sign - "$(DIST_DIR)/ac_metal_cts"
 	codesign --force --sign - "$(DIST_DIR)/adreno_hw_smoke"
 	lipo -info "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
 	otool -L "$(DIST_DIR)/AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal"
 	lipo -info "$(DIST_DIR)/metal_api_smoke"
 	otool -L "$(DIST_DIR)/metal_api_smoke"
+	lipo -info "$(DIST_DIR)/ac_metal_cts"
+	otool -L "$(DIST_DIR)/ac_metal_cts"
 
 test: build-arm64
 	ctest --test-dir "$(BUILD_ARM64)" --output-on-failure

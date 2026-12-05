@@ -42,7 +42,11 @@ jobs:
             echo "ERROR: AcAdrenoMetal.bundle links against non-system dylib!"
             exit 1
           fi
-          (cd dist && shasum -a 256 AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal metal_api_smoke adreno_hw_smoke > SHA256SUMS)
+          if otool -L dist/ac_metal_cts | grep -E '/opt/homebrew|/usr/local'; then
+            echo "ERROR: ac_metal_cts links against non-system dylib!"
+            exit 1
+          fi
+          (cd dist && shasum -a 256 AcAdrenoMetal.bundle/Contents/MacOS/AcAdrenoMetal metal_api_smoke ac_metal_cts adreno_hw_smoke > SHA256SUMS)
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
