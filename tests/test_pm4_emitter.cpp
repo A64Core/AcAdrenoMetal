@@ -258,7 +258,21 @@ define <4 x float> @tri_fs(<4 x float> %pos, <2 x float> %uv, ptr addrspace(1) %
     fprintf (stderr, "FAIL: EmitSysmemRenderPass: %s\n", Err.c_str ());
     return 1;
   }
-  if (!ValidatePm4Stream (RpPm4.Data (), RpPm4.Count (), &N4, &N7)) {
+  std::unordered_map<uint32_t, uint32_t> RpRegs;
+  if (!ValidatePm4Stream (RpPm4.Data (), RpPm4.Count (), &N4, &N7, &RpRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegGrasLrzMrtInfo0 = 0x8102u;
+  constexpr uint32_t kRegRbRenderCntl    = 0x8801u;
+  constexpr uint32_t kRegRbSrgbCntl      = 0x880fu;
+  constexpr uint32_t kRegSpBlendCntl     = 0xa989u;
+  constexpr uint32_t kRegSpSrgbCntl      = 0xa98au;
+  if ((RpRegs[kRegRbRenderCntl] != 0x10u) || (RpRegs[kRegSpBlendCntl] != 0x101u) ||
+      (RpRegs[kRegGrasLrzMrtInfo0] != 0x30u) || (RpRegs[kRegSpSrgbCntl] != RpRegs[kRegRbSrgbCntl])) {
+    fprintf (stderr,
+             "FAIL: SYSMEM 3D regs mismatch (renderCntl=0x%x spBlend=0x%x lrzMrt0=0x%x rbSrgb=0x%x spSrgb=0x%x)\n",
+             RpRegs[kRegRbRenderCntl], RpRegs[kRegSpBlendCntl], RpRegs[kRegGrasLrzMrtInfo0], RpRegs[kRegRbSrgbCntl],
+             RpRegs[kRegSpSrgbCntl]);
     return 1;
   }
   printf ("PASS: SYSMEM 3D RenderPass PM4 validated (%u dwords: %u PKT4, %u PKT7)\n", RpPm4.Count (), N4, N7);
@@ -320,15 +334,19 @@ keep:
     return 1;
   }
   constexpr uint32_t kRegGrasClInterpCntl       = 0x8005u;
+  constexpr uint32_t kRegGrasSuDepthPlaneCntl   = 0x8094u;
   constexpr uint32_t kRegRbInterpCntl           = 0x8809u;
   constexpr uint32_t kRegRbPsOutputCntl         = 0x880bu;
+  constexpr uint32_t kRegRbDepthPlaneCntl       = 0x8870u;
   constexpr uint32_t kRegSpPsInitialTexLoadCntl = 0xa99eu;
   constexpr uint32_t kRegSpLbParamLimit         = 0xb982u;
   constexpr uint32_t kRegSpRegProgId2           = 0xb985u;
 
   uint32_t GrasInterp   = FcRegs[kRegGrasClInterpCntl];
+  uint32_t GrasZPlane   = FcRegs[kRegGrasSuDepthPlaneCntl];
   uint32_t RbInterp     = FcRegs[kRegRbInterpCntl];
   uint32_t RbPsOut      = FcRegs[kRegRbPsOutputCntl];
+  uint32_t RbZPlane     = FcRegs[kRegRbDepthPlaneCntl];
   uint32_t InitTex      = FcRegs[kRegSpPsInitialTexLoadCntl];
   uint32_t LbParamLimit = FcRegs[kRegSpLbParamLimit];
   uint32_t ProgId2      = FcRegs[kRegSpRegProgId2];
@@ -336,10 +354,13 @@ keep:
   uint32_t ZwCoordReg   = (ProgId2 >> 24) & 0xFFu;
   if (((GrasInterp & 0x8u) == 0u) || ((RbInterp & 0x8u) == 0u) || ((GrasInterp & 0x3C0u) == 0u) ||
       ((RbInterp & 0x400u) != 0u) || ((RbPsOut & 0x2u) != 0u) || ((InitTex & 0x8u) == 0u) || (LbParamLimit != 7u) ||
-      (XyCoordReg == 0xFCu) || (ZwCoordReg != ((XyCoordReg + 2u) & 0xFFu))) {
+      (XyCoordReg == 0xFCu) || (ZwCoordReg != ((XyCoordReg + 2u) & 0xFFu)) || (GrasZPlane != 1u) || (RbZPlane != 1u) ||
+      (FcRegs[kRegRbRenderCntl] != 0x10u) || (FcRegs[kRegSpBlendCntl] != 0x100u)) {
     fprintf (stderr,
-             "FAIL: fc_fs regs mismatch (gras=0x%08x rb=0x%08x psOut=0x%08x initTex=0x%08x lb=0x%x prog2=0x%08x)\n",
-             GrasInterp, RbInterp, RbPsOut, InitTex, LbParamLimit, ProgId2);
+             "FAIL: fc_fs regs mismatch (gras=0x%08x rb=0x%08x psOut=0x%08x initTex=0x%x lb=0x%x prog2=0x%08x "
+             "zPlane=%u/%u render=0x%x spBlend=0x%x)\n",
+             GrasInterp, RbInterp, RbPsOut, InitTex, LbParamLimit, ProgId2, GrasZPlane, RbZPlane,
+             FcRegs[kRegRbRenderCntl], FcRegs[kRegSpBlendCntl]);
     return 1;
   }
   printf ("PASS: FragCoord+discard PM4 regs validated (gras=0x%x rb=0x%x prog2=0x%08x initTex=0x%x)\n", GrasInterp,

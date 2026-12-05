@@ -45,6 +45,12 @@ OddParityBit (uint32_t Val)
 }
 
 uint32_t
+LastBit (uint32_t Val)
+{
+  return (Val != 0u) ? (32u - static_cast<uint32_t> (__builtin_clz (Val))) : 0u;
+}
+
+uint32_t
 FloatToU32 (float F)
 {
   uint32_t U = 0;
@@ -1374,10 +1380,12 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.Emit (CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS);
   Cs.Emit64 (0ULL);
 
+  Cs.EmitWaitForIdle ();
   Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
                                       A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
                                       A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
                                       A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
+  Cs.EmitEventWrite (LRZ_FLUSH_INVALIDATE);
   Cs.EmitReg (REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_VERTEX | A6XX_VFD_MODE_CNTL_INSTANCE);
   Cs.EmitReg (REG_A6XX_RB_MODE_CNTL, 0x10u);
   Cs.EmitReg (REG_A6XX_GRAS_MODE_CNTL, 0x2u);
@@ -1386,6 +1394,10 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_VPC_SO_OVERRIDE, A6XX_VPC_SO_OVERRIDE_DISABLE);
   Cs.EmitReg (REG_A6XX_GRAS_LRZ_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_LRZ_CNTL, 0u);
+  Cs.EmitReg64 (REG_A6XX_GRAS_LRZ_BUFFER_BASE, 0ULL);
+  Cs.EmitReg (REG_A6XX_GRAS_LRZ_BUFFER_PITCH, 0u);
+  Cs.EmitReg (REG_A6XX_GRAS_LRZ_VIEW_INFO, 0u);
+  Cs.EmitReg64 (REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, 0ULL);
   Cs.EmitReg (REG_A6XX_RB_DEPTH_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_STENCIL_CNTL, 0u);
   Cs.EmitReg (REG_A6XX_RB_DEPTH_BUFFER_INFO, 0u);
@@ -1541,6 +1553,13 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
     }
     Cs.EmitWaitForIdle ();
+  } else {
+    // Always invalidate CCU before entering SYSMEM direct render even when no A2D clear runs.
+    Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+    if (HasDepth || HasStencil) {
+      Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
+    }
+    Cs.EmitWaitForIdle ();
   }
 
   // 3. Enter SYSMEM Direct Render mode (RM6_DIRECT_RENDER).
@@ -1554,6 +1573,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
   // Bin / render mode: SYSMEM direct rendering.
   Cs.EmitReg (REG_A6XX_RB_WINDOW_OFFSET, A6XX_RB_WINDOW_OFFSET_X (0u) | A6XX_RB_WINDOW_OFFSET_Y (0u));
+  Cs.EmitReg (REG_A6XX_RB_RESOLVE_WINDOW_OFFSET, 0u);
+  Cs.EmitReg (REG_A6XX_SP_WINDOW_OFFSET, 0u);
+  Cs.EmitReg (REG_A6XX_TPL1_WINDOW_OFFSET, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SC_WINDOW_SCISSOR_TL,
               A6XX_GRAS_SC_WINDOW_SCISSOR_TL_X (0u) | A6XX_GRAS_SC_WINDOW_SCISSOR_TL_Y (0u));
   Cs.EmitReg (REG_A6XX_GRAS_SC_WINDOW_SCISSOR_BR,
@@ -1567,7 +1589,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                            A6XX_GRAS_SC_BIN_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM));
   Cs.EmitReg (REG_A6XX_RB_CNTL,
               A6XX_RB_CNTL_RENDER_MODE (RENDERING_PASS) | A6XX_RB_CNTL_BUFFERS_LOCATION (BUFFERS_IN_SYSMEM));
-  Cs.EmitReg (REG_A6XX_RB_RENDER_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_RENDER_CNTL, A6XX_RB_RENDER_CNTL_CCUSINGLECACHELINESIZE (2u));
 
   // Viewport: Metal NDC x in [-1, 1], y in [-1, 1] (top-down -> yscale = -h/2, yoff = h/2), z in [0, 1].
   float HalfW = 0.5f * static_cast<float> (Pass.Width);
@@ -1612,11 +1634,14 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       SrgbMask |= (1u << rt);
     }
   }
+  enum a6xx_format Mrt0Fmt = (NumRts > 0u) ? ToA6xxFormat (Rts[0].Format) : FMT6_NONE;
+  Cs.EmitReg (REG_A6XX_GRAS_LRZ_MRT_BUFFER_INFO_0, A6XX_GRAS_LRZ_MRT_BUFFER_INFO_0_COLOR_FORMAT (Mrt0Fmt));
   Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (NumRts));
   Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (NumRts));
   Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, OutMask);
   Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, OutMask);
   Cs.EmitReg (REG_A6XX_RB_SRGB_CNTL, SrgbMask);
+  Cs.EmitReg (REG_A6XX_SP_SRGB_CNTL, SrgbMask);
   for (uint32_t rt = 0; rt < NumRts; ++rt) {
     const auto      &Rt      = Rts[rt];
     enum a6xx_format Fmt     = ToA6xxFormat (Rt.Format);
@@ -1633,6 +1658,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_RB_MRT_ARRAY_PITCH (rt), A6XX_RB_MRT_ARRAY_PITCH (RtSize));
     Cs.EmitReg64 (REG_A6XX_RB_MRT_BASE (rt), Rt.GpuIova);
     Cs.EmitReg (REG_A6XX_RB_MRT_BASE_GMEM (rt), 0u);
+    Cs.EmitReg64 (REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR (rt), 0ULL);
+    Cs.EmitReg (REG_A6XX_RB_COLOR_FLAG_BUFFER_PITCH (rt), 0u);
   }
 
   // Program Depth & Separate Stencil SYSMEM buffers when attached.
@@ -1787,7 +1814,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_RB_BLEND_CNTL, A6XX_RB_BLEND_CNTL_BLEND_READS_DEST (BlendMask) |
                                           A6XX_RB_BLEND_CNTL_INDEPENDENT_BLEND |
                                           A6XX_RB_BLEND_CNTL_SAMPLE_MASK (0xFFFFu));
-    Cs.EmitReg (REG_A6XX_SP_BLEND_CNTL, A6XX_SP_BLEND_CNTL_ENABLE_BLEND (BlendMask));
+    Cs.EmitReg (REG_A6XX_SP_BLEND_CNTL,
+                A6XX_SP_BLEND_CNTL_ENABLE_BLEND (BlendMask) | A6XX_SP_BLEND_CNTL_INDEPENDENT_BLEND_EN);
 
     // Per-draw Depth & Stencil state.
     const auto &Ds          = Draw.DepthStencil;
@@ -1809,7 +1837,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                      (Ds.DepthWriteEnable ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u);
       GrasDepthCtl = A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE;
     }
-    enum a6xx_ztest_mode ZMode = (Fs.HasKill || FsWritesZ) ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    enum a6xx_ztest_mode ZMode = (!DoDepthTest || Fs.HasKill || FsWritesZ) ? A6XX_LATE_Z : A6XX_EARLY_Z;
     Cs.EmitReg (REG_A6XX_RB_DEPTH_PLANE_CNTL, A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
     Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL, A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
     Cs.EmitReg (REG_A6XX_RB_DEPTH_CNTL, RbDepthCntl);
@@ -1878,7 +1906,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     for (const auto &In : Fs.Inputs) {
       if (!In.SysVal && In.Bary) {
         FsSlotInfo[In.Slot] = {In.InLoc, In.CompMask};
-        uint32_t Comps      = static_cast<uint32_t> (__builtin_popcount (In.CompMask));
+        uint32_t Comps      = LastBit (In.CompMask);
         for (uint32_t c = 0; c < Comps; ++c) {
           uint32_t Loc = static_cast<uint32_t> (In.InLoc) + c;
           if (Loc < 128u) {
@@ -2180,11 +2208,13 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     uint32_t InterpModes[8] = {};
     for (const auto &In : Fs.Inputs) {
       if (!In.SysVal && In.Bary && In.Flat) {
-        uint32_t Comps = static_cast<uint32_t> (__builtin_popcount (In.CompMask));
-        for (uint32_t c = 0; c < Comps; ++c) {
-          uint32_t Loc = static_cast<uint32_t> (In.InLoc) + c;
-          if (Loc < 128u) {
-            InterpModes[Loc / 16u] |= (2u << ((Loc % 16u) * 2u));
+        uint32_t Loc = static_cast<uint32_t> (In.InLoc);
+        for (uint32_t c = 0; c < 4u; ++c) {
+          if ((In.CompMask & (1u << c)) != 0u) {
+            if (Loc < 128u) {
+              InterpModes[Loc / 16u] |= (2u << ((Loc % 16u) * 2u));
+            }
+            ++Loc;
           }
         }
       }
@@ -2293,11 +2323,12 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
   Cs.EmitWaitForIdle ();
   Cs.EmitSetMarker (RM6_BLIT2DSCALE);
 
-  // Configure full CCU color cache at GMEM +1 MiB and quarter depth cache at 0 (matches KMD A2D path).
-  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL,
-              A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE | A6XX_RB_CCU_CNTL_CONCURRENT_RESOLVE |
-                A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
-                A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) | A6XX_RB_CCU_CNTL_COLOR_OFFSET (0x00100000u));
+  // Match SYSMEM CCU configuration across 2D copies and 3D render passes.
+  Cs.EmitWaitForIdle ();
+  Cs.EmitReg (REG_A6XX_RB_CCU_CNTL, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_CACHE_SIZE (CCU_CACHE_SIZE_FULL) |
+                                      A6XX_RB_CCU_CNTL_DEPTH_OFFSET (0u) |
+                                      A6XX_RB_CCU_CNTL_COLOR_OFFSET (kA6xxSysmemColorOff));
 
   enum a6xx_format DstFmt  = ToA6xxFormat (Desc.DstFormat);
   enum a6xx_format SrcFmt  = ToA6xxFormat (Desc.SrcFormat);
