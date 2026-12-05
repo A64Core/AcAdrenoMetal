@@ -420,7 +420,7 @@ define <4 x float> @tex_read_off_fs(ptr addrspace(1) %tex, <4 x float> %pos) {
 
   {
     std::vector<uint8_t> ReadBc;
-    if (!AssembleIrToBitcode (kTexReadOffsetIr, ReadBc)) {
+    if (!AssembleIr (kTexReadOffsetIr, ReadBc)) {
       fprintf (stderr, "FAIL: assemble synthetic tex_read_off_fs IR\n");
       return false;
     }
