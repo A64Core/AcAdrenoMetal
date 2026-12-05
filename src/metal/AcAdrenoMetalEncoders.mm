@@ -32,7 +32,44 @@ struct BoundTextureSlot {
   uint32_t                ArrayLength   = 1u;
   uint32_t                BytesPerImage = 0u;
   AcAdreno::AcTextureType Type          = AcAdreno::AcTextureType::Tex2D;
+  uint8_t                 Swizzle[4]    = {0u, 1u, 2u, 3u};
 };
+
+BoundTextureSlot
+MakeBoundTextureSlot (AcAdrenoMetalTexture *Tex)
+{
+  BoundTextureSlot Slot;
+  Slot.Valid         = true;
+  Slot.GpuIova       = Tex.gpuIova;
+  Slot.Width         = static_cast<uint32_t> (Tex.width);
+  Slot.Height        = static_cast<uint32_t> (Tex.height);
+  Slot.BytesPerRow   = Tex.bytesPerRow;
+  Slot.Format        = Tex.adrenoFormat;
+  Slot.Depth         = static_cast<uint32_t> (Tex.depth);
+  Slot.ArrayLength   = static_cast<uint32_t> (Tex.arrayLength);
+  Slot.BytesPerImage = Tex.bytesPerImage;
+  Slot.Type          = Tex.adrenoTextureType;
+  [Tex getAdrenoSwizzle:Slot.Swizzle];
+  return Slot;
+}
+
+AcAdreno::AcTextureBinding
+ToTextureBinding (uint32_t SlotIdx, const BoundTextureSlot &S)
+{
+  AcAdreno::AcTextureBinding B;
+  B.Slot          = SlotIdx;
+  B.GpuIova       = S.GpuIova;
+  B.Width         = S.Width;
+  B.Height        = S.Height;
+  B.BytesPerRow   = S.BytesPerRow;
+  B.Format        = S.Format;
+  B.Depth         = S.Depth;
+  B.ArrayLength   = S.ArrayLength;
+  B.BytesPerImage = S.BytesPerImage;
+  B.Type          = S.Type;
+  std::memcpy (B.Swizzle, S.Swizzle, sizeof (B.Swizzle));
+  return B;
+}
 
 struct BoundSamplerSlot {
   bool                       Valid = false;
@@ -187,16 +224,7 @@ MtlCullToAc (MTLCullMode Mode)
   if (Tex.isSharedCoherent) {
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
   }
-  _textures[index] = {true,
-                      Tex.gpuIova,
-                      static_cast<uint32_t> (Tex.width),
-                      static_cast<uint32_t> (Tex.height),
-                      Tex.bytesPerRow,
-                      Tex.adrenoFormat,
-                      static_cast<uint32_t> (Tex.depth),
-                      static_cast<uint32_t> (Tex.arrayLength),
-                      Tex.bytesPerImage,
-                      Tex.adrenoTextureType};
+  _textures[index] = MakeBoundTextureSlot (Tex);
 }
 
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
@@ -291,9 +319,7 @@ MtlCullToAc (MTLCullMode Mode)
       Desc.Buffers.push_back ({i, _buffers[i].GpuIova, _buffers[i].SizeBytes});
     }
     if (_textures[i].Valid) {
-      Desc.Textures.push_back ({i, _textures[i].GpuIova, _textures[i].Width, _textures[i].Height,
-                                _textures[i].BytesPerRow, _textures[i].Format, _textures[i].Depth,
-                                _textures[i].ArrayLength, _textures[i].BytesPerImage, _textures[i].Type});
+      Desc.Textures.push_back (ToTextureBinding (i, _textures[i]));
     }
     if (_samplers[i].Valid) {
       Desc.Samplers.push_back (_samplers[i].Desc);
@@ -431,6 +457,7 @@ MtlCullToAc (MTLCullMode Mode)
   float                                       _blendColor[4];
   uint8_t                                     _stencilRefFront;
   uint8_t                                     _stencilRefBack;
+  BOOL                                        _pendingBarrier;
 }
 
 + (void)load
@@ -699,16 +726,7 @@ MtlCullToAc (MTLCullMode Mode)
   if (Tex.isSharedCoherent) {
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:NO];
   }
-  _vsTextures[index] = {true,
-                        Tex.gpuIova,
-                        static_cast<uint32_t> (Tex.width),
-                        static_cast<uint32_t> (Tex.height),
-                        Tex.bytesPerRow,
-                        Tex.adrenoFormat,
-                        static_cast<uint32_t> (Tex.depth),
-                        static_cast<uint32_t> (Tex.arrayLength),
-                        Tex.bytesPerImage,
-                        Tex.adrenoTextureType};
+  _vsTextures[index] = MakeBoundTextureSlot (Tex);
 }
 
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
@@ -824,16 +842,7 @@ MtlCullToAc (MTLCullMode Mode)
   if (Tex.isSharedCoherent) {
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:NO];
   }
-  _fsTextures[index] = {true,
-                        Tex.gpuIova,
-                        static_cast<uint32_t> (Tex.width),
-                        static_cast<uint32_t> (Tex.height),
-                        Tex.bytesPerRow,
-                        Tex.adrenoFormat,
-                        static_cast<uint32_t> (Tex.depth),
-                        static_cast<uint32_t> (Tex.arrayLength),
-                        Tex.bytesPerImage,
-                        Tex.adrenoTextureType};
+  _fsTextures[index] = MakeBoundTextureSlot (Tex);
 }
 
 - (void)setFragmentTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
@@ -906,6 +915,8 @@ MtlCullToAc (MTLCullMode Mode)
   }
   Draw.DepthStencil.StencilRefFront = _stencilRefFront;
   Draw.DepthStencil.StencilRefBack  = _stencilRefBack;
+  Draw.BarrierBefore                = _pendingBarrier ? true : false;
+  _pendingBarrier                   = NO;
   Draw.CullMode                     = MtlCullToAc (_cullMode);
   Draw.FrontFaceCCW                 = (_frontWinding == MTLWindingCounterClockwise);
 
@@ -931,9 +942,7 @@ MtlCullToAc (MTLCullMode Mode)
       Draw.VsBuffers.push_back ({i, _vsBuffers[i].GpuIova, _vsBuffers[i].SizeBytes});
     }
     if (_vsTextures[i].Valid) {
-      Draw.VsTextures.push_back ({i, _vsTextures[i].GpuIova, _vsTextures[i].Width, _vsTextures[i].Height,
-                                  _vsTextures[i].BytesPerRow, _vsTextures[i].Format, _vsTextures[i].Depth,
-                                  _vsTextures[i].ArrayLength, _vsTextures[i].BytesPerImage, _vsTextures[i].Type});
+      Draw.VsTextures.push_back (ToTextureBinding (i, _vsTextures[i]));
     }
     if (_vsSamplers[i].Valid) {
       Draw.VsSamplers.push_back (_vsSamplers[i].Desc);
@@ -942,9 +951,7 @@ MtlCullToAc (MTLCullMode Mode)
       Draw.FsBuffers.push_back ({i, _fsBuffers[i].GpuIova, _fsBuffers[i].SizeBytes});
     }
     if (_fsTextures[i].Valid) {
-      Draw.FsTextures.push_back ({i, _fsTextures[i].GpuIova, _fsTextures[i].Width, _fsTextures[i].Height,
-                                  _fsTextures[i].BytesPerRow, _fsTextures[i].Format, _fsTextures[i].Depth,
-                                  _fsTextures[i].ArrayLength, _fsTextures[i].BytesPerImage, _fsTextures[i].Type});
+      Draw.FsTextures.push_back (ToTextureBinding (i, _fsTextures[i]));
     }
     if (_fsSamplers[i].Valid) {
       Draw.FsSamplers.push_back (_fsSamplers[i].Desc);
@@ -1063,6 +1070,34 @@ MtlCullToAc (MTLCullMode Mode)
 {
   (void)fence;
   (void)stages;
+  _pendingBarrier = YES;
+}
+
+- (void)textureBarrier
+{
+  _pendingBarrier = YES;
+}
+
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+                   afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before
+{
+  (void)scope;
+  (void)after;
+  (void)before;
+  _pendingBarrier = YES;
+}
+
+- (void)memoryBarrierWithResources:(const id<MTLResource> __unsafe_unretained *)resources
+                             count:(NSUInteger)count
+                       afterStages:(MTLRenderStages)after
+                      beforeStages:(MTLRenderStages)before
+{
+  (void)resources;
+  (void)count;
+  (void)after;
+  (void)before;
+  _pendingBarrier = YES;
 }
 
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage

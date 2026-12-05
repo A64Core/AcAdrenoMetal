@@ -79,36 +79,102 @@ AcPixelFormatFromMtl (MTLPixelFormat Fmt)
       return AcPixelFormat::RGBA8Unorm;
     case MTLPixelFormatRGBA8Unorm_sRGB:
       return AcPixelFormat::RGBA8UnormSrgb;
+    case MTLPixelFormatRGBA8Snorm:
+      return AcPixelFormat::RGBA8Snorm;
+    case MTLPixelFormatRGBA8Uint:
+      return AcPixelFormat::RGBA8Uint;
+    case MTLPixelFormatRGBA8Sint:
+      return AcPixelFormat::RGBA8Sint;
     case MTLPixelFormatRGBA16Float:
       return AcPixelFormat::RGBA16Float;
+    case MTLPixelFormatRGBA16Unorm:
+      return AcPixelFormat::RGBA16Unorm;
+    case MTLPixelFormatRGBA16Snorm:
+      return AcPixelFormat::RGBA16Snorm;
+    case MTLPixelFormatRGBA16Uint:
+      return AcPixelFormat::RGBA16Uint;
+    case MTLPixelFormatRGBA16Sint:
+      return AcPixelFormat::RGBA16Sint;
     case MTLPixelFormatR8Unorm:
       return AcPixelFormat::R8Unorm;
+    case MTLPixelFormatR8Unorm_sRGB:
+      return AcPixelFormat::R8UnormSrgb;
+    case MTLPixelFormatR8Snorm:
+      return AcPixelFormat::R8Snorm;
+    case MTLPixelFormatR8Uint:
+      return AcPixelFormat::R8Uint;
+    case MTLPixelFormatR8Sint:
+      return AcPixelFormat::R8Sint;
     case MTLPixelFormatA8Unorm:
       return AcPixelFormat::A8Unorm;
     case MTLPixelFormatRG8Unorm:
       return AcPixelFormat::RG8Unorm;
+    case MTLPixelFormatRG8Unorm_sRGB:
+      return AcPixelFormat::RG8UnormSrgb;
+    case MTLPixelFormatRG8Snorm:
+      return AcPixelFormat::RG8Snorm;
+    case MTLPixelFormatRG8Uint:
+      return AcPixelFormat::RG8Uint;
+    case MTLPixelFormatRG8Sint:
+      return AcPixelFormat::RG8Sint;
     case MTLPixelFormatR16Float:
       return AcPixelFormat::R16Float;
-    case MTLPixelFormatRG16Float:
-      return AcPixelFormat::RG16Float;
     case MTLPixelFormatR16Unorm:
       return AcPixelFormat::R16Unorm;
+    case MTLPixelFormatR16Snorm:
+      return AcPixelFormat::R16Snorm;
+    case MTLPixelFormatR16Uint:
+      return AcPixelFormat::R16Uint;
+    case MTLPixelFormatR16Sint:
+      return AcPixelFormat::R16Sint;
+    case MTLPixelFormatRG16Float:
+      return AcPixelFormat::RG16Float;
     case MTLPixelFormatRG16Unorm:
       return AcPixelFormat::RG16Unorm;
-    case MTLPixelFormatRGBA16Unorm:
-      return AcPixelFormat::RGBA16Unorm;
+    case MTLPixelFormatRG16Snorm:
+      return AcPixelFormat::RG16Snorm;
+    case MTLPixelFormatRG16Uint:
+      return AcPixelFormat::RG16Uint;
+    case MTLPixelFormatRG16Sint:
+      return AcPixelFormat::RG16Sint;
     case MTLPixelFormatR32Float:
       return AcPixelFormat::R32Float;
+    case MTLPixelFormatR32Uint:
+      return AcPixelFormat::R32Uint;
+    case MTLPixelFormatR32Sint:
+      return AcPixelFormat::R32Sint;
     case MTLPixelFormatRG32Float:
       return AcPixelFormat::RG32Float;
+    case MTLPixelFormatRG32Uint:
+      return AcPixelFormat::RG32Uint;
+    case MTLPixelFormatRG32Sint:
+      return AcPixelFormat::RG32Sint;
     case MTLPixelFormatRGBA32Float:
       return AcPixelFormat::RGBA32Float;
+    case MTLPixelFormatRGBA32Uint:
+      return AcPixelFormat::RGBA32Uint;
+    case MTLPixelFormatRGBA32Sint:
+      return AcPixelFormat::RGBA32Sint;
     case MTLPixelFormatBGR10A2Unorm:
     case MTLPixelFormatBGR10_XR:
     case MTLPixelFormatBGR10_XR_sRGB:
       return AcPixelFormat::BGR10A2Unorm;
     case MTLPixelFormatRGB10A2Unorm:
       return AcPixelFormat::RGB10A2Unorm;
+    case MTLPixelFormatRGB10A2Uint:
+      return AcPixelFormat::RGB10A2Uint;
+    case MTLPixelFormatRG11B10Float:
+      return AcPixelFormat::RG11B10Float;
+    case MTLPixelFormatRGB9E5Float:
+      return AcPixelFormat::RGB9E5Float;
+    case MTLPixelFormatB5G6R5Unorm:
+      return AcPixelFormat::B5G6R5Unorm;
+    case MTLPixelFormatBGR5A1Unorm:
+      return AcPixelFormat::BGR5A1Unorm;
+    case MTLPixelFormatABGR4Unorm:
+      return AcPixelFormat::ABGR4Unorm;
+    case MTLPixelFormatA1BGR5Unorm:
+      return AcPixelFormat::A1BGR5Unorm;
     case MTLPixelFormatDepth32Float:
     case MTLPixelFormatDepth32Float_Stencil8:
       return AcPixelFormat::Depth32Float;
@@ -129,20 +195,53 @@ AcPixelFormatIsSupported (MTLPixelFormat Fmt)
     case MTLPixelFormatBGRA8Unorm_sRGB:
     case MTLPixelFormatRGBA8Unorm:
     case MTLPixelFormatRGBA8Unorm_sRGB:
+    case MTLPixelFormatRGBA8Snorm:
+    case MTLPixelFormatRGBA8Uint:
+    case MTLPixelFormatRGBA8Sint:
     case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRGBA16Snorm:
+    case MTLPixelFormatRGBA16Uint:
+    case MTLPixelFormatRGBA16Sint:
     case MTLPixelFormatR8Unorm:
+    case MTLPixelFormatR8Unorm_sRGB:
+    case MTLPixelFormatR8Snorm:
+    case MTLPixelFormatR8Uint:
+    case MTLPixelFormatR8Sint:
     case MTLPixelFormatA8Unorm:
     case MTLPixelFormatRG8Unorm:
+    case MTLPixelFormatRG8Unorm_sRGB:
+    case MTLPixelFormatRG8Snorm:
+    case MTLPixelFormatRG8Uint:
+    case MTLPixelFormatRG8Sint:
     case MTLPixelFormatR16Float:
-    case MTLPixelFormatRG16Float:
     case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Snorm:
+    case MTLPixelFormatR16Uint:
+    case MTLPixelFormatR16Sint:
+    case MTLPixelFormatRG16Float:
     case MTLPixelFormatRG16Unorm:
-    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRG16Snorm:
+    case MTLPixelFormatRG16Uint:
+    case MTLPixelFormatRG16Sint:
     case MTLPixelFormatR32Float:
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
     case MTLPixelFormatRG32Float:
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
     case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRGBA32Uint:
+    case MTLPixelFormatRGBA32Sint:
     case MTLPixelFormatBGR10A2Unorm:
     case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatRGB10A2Uint:
+    case MTLPixelFormatRG11B10Float:
+    case MTLPixelFormatRGB9E5Float:
+    case MTLPixelFormatB5G6R5Unorm:
+    case MTLPixelFormatBGR5A1Unorm:
+    case MTLPixelFormatABGR4Unorm:
+    case MTLPixelFormatA1BGR5Unorm:
     case MTLPixelFormatBGR10_XR:
     case MTLPixelFormatBGR10_XR_sRGB:
     case MTLPixelFormatDepth32Float:

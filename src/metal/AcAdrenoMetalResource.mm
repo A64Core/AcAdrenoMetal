@@ -6,7 +6,10 @@
 #import "metal/AcAdrenoMetalInternal.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <unordered_set>
 
 // ============================================================================
 // AcAdrenoMetalBuffer
@@ -97,6 +100,32 @@
 - (uint64_t)gpuIova
 {
   return _gpuBuf.GpuIova;
+}
+
+- (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle
+{
+  auto MapSwiz = [] (MTLTextureSwizzle S, uint8_t DefaultChan) -> uint8_t {
+    switch (S) {
+      case MTLTextureSwizzleZero:
+        return 4u;
+      case MTLTextureSwizzleOne:
+        return 5u;
+      case MTLTextureSwizzleRed:
+        return 0u;
+      case MTLTextureSwizzleGreen:
+        return 1u;
+      case MTLTextureSwizzleBlue:
+        return 2u;
+      case MTLTextureSwizzleAlpha:
+        return 3u;
+      default:
+        return DefaultChan;
+    }
+  };
+  outSwizzle[0] = MapSwiz (_swizzle.red, 0u);
+  outSwizzle[1] = MapSwiz (_swizzle.green, 1u);
+  outSwizzle[2] = MapSwiz (_swizzle.blue, 2u);
+  outSwizzle[3] = MapSwiz (_swizzle.alpha, 3u);
 }
 
 - (BOOL)isSharedCoherent
@@ -313,8 +342,11 @@
   AcAdrenoMetalBuffer      *_backingBuffer;
   NSUInteger                _bufferOffset;
   AcAdrenoMetalTexture     *_parentTexture;
+  NSUInteger                _parentRelativeLevel;
+  NSUInteger                _parentRelativeSlice;
   IOSurfaceRef              _iosurface;
   NSUInteger                _iosurfacePlane;
+  uint64_t                  _iosurfacePlaneOffset;
   MTLPixelFormat            _pixelFormat;
   AcAdreno::AcPixelFormat   _adrenoFormat;
   MTLTextureType            _textureType;
@@ -346,8 +378,20 @@
 
 - (void)initCommonFromDescriptor:(MTLTextureDescriptor *)descriptor
 {
-  _pixelFormat        = descriptor.pixelFormat;
-  _adrenoFormat       = AcAdreno::AcPixelFormatFromMtl (_pixelFormat);
+  _pixelFormat  = descriptor.pixelFormat;
+  _adrenoFormat = AcAdreno::AcPixelFormatFromMtl (_pixelFormat);
+  if (!AcAdreno::AcPixelFormatIsSupported (_pixelFormat)) {
+    static std::mutex                     LogMtx;
+    static std::unordered_set<NSUInteger> LoggedFmts;
+    std::lock_guard<std::mutex>           Lock (LogMtx);
+    if (LoggedFmts.insert (static_cast<NSUInteger> (_pixelFormat)).second) {
+      char Msg[128];
+      std::snprintf (Msg, sizeof (Msg), "UNSUPPORTED MTLPixelFormat=%lu (%lux%lu)",
+                     static_cast<unsigned long> (_pixelFormat), static_cast<unsigned long> (descriptor.width),
+                     static_cast<unsigned long> (descriptor.height));
+      [_device logMessage:Msg];
+    }
+  }
   _textureType        = descriptor.textureType;
   _adrenoTextureType  = AcAdreno::AcTextureTypeFromMtl (_textureType);
   _width              = std::max<NSUInteger> (descriptor.width, 1u);
@@ -438,6 +482,15 @@
 
   size_t SurfBpr = (plane < IOSurfaceGetPlaneCount (_iosurface)) ? IOSurfaceGetBytesPerRowOfPlane (_iosurface, plane)
                                                                  : IOSurfaceGetBytesPerRow (_iosurface);
+  if ((plane > 0u) && (plane < IOSurfaceGetPlaneCount (_iosurface))) {
+    IOSurfaceLock (_iosurface, kIOSurfaceLockReadOnly, nullptr);
+    const auto *Base0 = static_cast<const uint8_t *> (IOSurfaceGetBaseAddress (_iosurface));
+    const auto *BaseP = static_cast<const uint8_t *> (IOSurfaceGetBaseAddressOfPlane (_iosurface, plane));
+    if ((Base0 != nullptr) && (BaseP != nullptr) && (BaseP >= Base0)) {
+      _iosurfacePlaneOffset = static_cast<uint64_t> (BaseP - Base0);
+    }
+    IOSurfaceUnlock (_iosurface, kIOSurfaceLockReadOnly, nullptr);
+  }
   if (SurfBpr > 0u) {
     _bytesPerRow = static_cast<uint32_t> (SurfBpr);
   } else if (_ownedBuf.BytesPerRow > 0u) {
@@ -487,10 +540,23 @@
     return nil;
   }
 
-  _device             = static_cast<AcAdrenoMetalDevice *> (parent.device);
-  _parentTexture      = parent;
-  _pixelFormat        = pixelFormat;
-  _adrenoFormat       = AcAdreno::AcPixelFormatFromMtl (pixelFormat);
+  _device              = static_cast<AcAdrenoMetalDevice *> (parent.device);
+  _parentTexture       = parent;
+  _parentRelativeLevel = levelRange.location;
+  _parentRelativeSlice = sliceRange.location;
+  _pixelFormat         = pixelFormat;
+  _adrenoFormat        = AcAdreno::AcPixelFormatFromMtl (pixelFormat);
+  if (!AcAdreno::AcPixelFormatIsSupported (pixelFormat)) {
+    static std::mutex                     LogMtx;
+    static std::unordered_set<NSUInteger> LoggedFmts;
+    std::lock_guard<std::mutex>           Lock (LogMtx);
+    if (LoggedFmts.insert (static_cast<NSUInteger> (pixelFormat)).second) {
+      char Msg[128];
+      std::snprintf (Msg, sizeof (Msg), "UNSUPPORTED view MTLPixelFormat=%lu",
+                     static_cast<unsigned long> (pixelFormat));
+      [_device logMessage:Msg];
+    }
+  }
   _textureType        = textureType;
   _adrenoTextureType  = AcAdreno::AcTextureTypeFromMtl (textureType);
   _width              = parent.width;
@@ -540,24 +606,25 @@
 - (uint64_t)gpuIova
 {
   if (_parentTexture != nil) {
-    return _parentTexture.gpuIova;
+    return _parentTexture.gpuIova + static_cast<uint64_t> (_parentRelativeSlice) * _parentTexture.bytesPerImage;
   }
   if (_backingBuffer != nil) {
     return _backingBuffer.gpuIova + static_cast<uint64_t> (_bufferOffset);
   }
-  return _ownedBuf.GpuIova;
+  return _ownedBuf.GpuIova + _iosurfacePlaneOffset;
 }
 
 - (uint8_t *)cpuPtr
 {
   if (_parentTexture != nil) {
-    return _parentTexture.cpuPtr;
+    uint8_t *Base = _parentTexture.cpuPtr;
+    return (Base != nullptr) ? (Base + _parentRelativeSlice * _parentTexture.bytesPerImage) : nullptr;
   }
   if (_backingBuffer != nil) {
     uint8_t *Base = _backingBuffer.gpuBuffer.CpuPtr;
     return (Base != nullptr) ? (Base + _bufferOffset) : nullptr;
   }
-  return _ownedBuf.CpuPtr;
+  return (_ownedBuf.CpuPtr != nullptr) ? (_ownedBuf.CpuPtr + _iosurfacePlaneOffset) : nullptr;
 }
 
 - (uint64_t)backingSize
@@ -589,6 +656,32 @@
 - (AcAdreno::AcTextureType)adrenoTextureType
 {
   return _adrenoTextureType;
+}
+
+- (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle
+{
+  auto MapSwiz = [] (MTLTextureSwizzle S, uint8_t DefaultChan) -> uint8_t {
+    switch (S) {
+      case MTLTextureSwizzleZero:
+        return 4u;
+      case MTLTextureSwizzleOne:
+        return 5u;
+      case MTLTextureSwizzleRed:
+        return 0u;
+      case MTLTextureSwizzleGreen:
+        return 1u;
+      case MTLTextureSwizzleBlue:
+        return 2u;
+      case MTLTextureSwizzleAlpha:
+        return 3u;
+      default:
+        return DefaultChan;
+    }
+  };
+  outSwizzle[0] = MapSwiz (_swizzle.red, 0u);
+  outSwizzle[1] = MapSwiz (_swizzle.green, 1u);
+  outSwizzle[2] = MapSwiz (_swizzle.blue, 2u);
+  outSwizzle[3] = MapSwiz (_swizzle.alpha, 3u);
 }
 
 - (BOOL)isSharedCoherent
@@ -679,12 +772,12 @@
 
 - (NSUInteger)parentRelativeLevel
 {
-  return 0u;
+  return _parentRelativeLevel;
 }
 
 - (NSUInteger)parentRelativeSlice
 {
-  return 0u;
+  return _parentRelativeSlice;
 }
 
 - (id<MTLBuffer>)buffer

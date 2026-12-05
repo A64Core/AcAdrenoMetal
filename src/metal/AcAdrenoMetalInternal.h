@@ -144,6 +144,8 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 @property (readonly, nonatomic) AcAdreno::AcTextureType adrenoTextureType;
 @property (readonly, nonatomic) BOOL                    isSharedCoherent;
 
+- (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle;
+
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
                     descriptor:(MTLTextureDescriptor *)descriptor

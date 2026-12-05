@@ -200,15 +200,50 @@ entry:
 !6 = !{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2"}
 )IR";
 
+  // 5. Half-precision vertex attribute & varying pair (verifies 32-bit VFD/VPC IO promotion + f16 conversion).
+  const char *kHalfVertexIr = R"IR(
+%HalfVsOut = type { <4 x float>, <4 x half> }
+
+define %HalfVsOut @half_vs(<4 x float> %pos, <4 x half> %col) {
+entry:
+  %s0 = insertvalue %HalfVsOut undef, <4 x float> %pos, 0
+  %s1 = insertvalue %HalfVsOut %s0, <4 x half> %col, 1
+  ret %HalfVsOut %s1
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @half_vs, !1, !2}
+!1 = !{!3, !4}
+!2 = !{!5, !6}
+!3 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!4 = !{!"air.vertex_output", !"air.arg_name", !"col", !"air.arg_type_name", !"half4"}
+!5 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4"}
+!6 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"half4"}
+)IR";
+
+  const char *kHalfFragmentIr = R"IR(
+define <4 x half> @half_fs(<4 x half> %col) {
+entry:
+  %c2 = fmul <4 x half> %col, <half 0xH3800, half 0xH3800, half 0xH3800, half 0xH3C00>
+  ret <4 x half> %c2
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @half_fs, !1, !2}
+!1 = !{!3}
+!2 = !{!4}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"half4"}
+!4 = !{i32 0, !"air.fragment_input", !"air.arg_name", !"col", !"air.arg_type_name", !"half4", !"air.center", !"air.perspective"}
+)IR";
+
   struct Case {
     const char *Name;
     const char *Ir;
   };
   const Case Cases[] = {
-    {"vec_scale_add", kComputeIr},
-    {"quad_vs", kVertexIr},
-    {"quad_fs", kFragmentIr},
-    {"air29_intrinsics_cs", kAir29ComputeIr},
+    {"vec_scale_add", kComputeIr}, {"quad_vs", kVertexIr},
+    {"quad_fs", kFragmentIr},      {"air29_intrinsics_cs", kAir29ComputeIr},
+    {"half_vs", kHalfVertexIr},    {"half_fs", kHalfFragmentIr},
   };
 
   for (const auto &C : Cases) {
@@ -242,6 +277,20 @@ entry:
       if (Out.Disassembly.find ("bary.f") == std::string::npos) {
         fprintf (stderr, "FAIL: quad_fs disassembly missing bary.f:\n%s\n", Out.Disassembly.c_str ());
         return false;
+      }
+    }
+    if (std::string (C.Name) == "half_vs") {
+      for (const auto &In : Out.Inputs) {
+        if (!In.SysVal && In.Half) {
+          fprintf (stderr, "FAIL: half_vs vertex input must be 32-bit for A6xx VFD\n");
+          return false;
+        }
+      }
+      for (const auto &O : Out.Outputs) {
+        if (O.Half) {
+          fprintf (stderr, "FAIL: half_vs varying output must be 32-bit for A6xx VPC\n");
+          return false;
+        }
       }
     }
     printf ("PASS: synthetic %-14s -> %3zu dwords, fullreg=%u, halfreg=%u, constlen=%u\n", C.Name,

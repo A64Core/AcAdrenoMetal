@@ -37,6 +37,39 @@ enum class AcPixelFormat : uint8_t {
   Depth32Float        = 18,
   Depth24UnormStencil = 19,
   Stencil8            = 20,
+  R8Snorm             = 21,
+  R8Uint              = 22,
+  R8Sint              = 23,
+  R8UnormSrgb         = 24,
+  RG8Snorm            = 25,
+  RG8Uint             = 26,
+  RG8Sint             = 27,
+  RG8UnormSrgb        = 28,
+  RGBA8Snorm          = 29,
+  RGBA8Uint           = 30,
+  RGBA8Sint           = 31,
+  R16Snorm            = 32,
+  R16Uint             = 33,
+  R16Sint             = 34,
+  RG16Snorm           = 35,
+  RG16Uint            = 36,
+  RG16Sint            = 37,
+  RGBA16Snorm         = 38,
+  RGBA16Uint          = 39,
+  RGBA16Sint          = 40,
+  R32Uint             = 41,
+  R32Sint             = 42,
+  RG32Uint            = 43,
+  RG32Sint            = 44,
+  RGBA32Uint          = 45,
+  RGBA32Sint          = 46,
+  RG11B10Float        = 47,
+  RGB9E5Float         = 48,
+  RGB10A2Uint         = 49,
+  B5G6R5Unorm         = 50,
+  BGR5A1Unorm         = 51,
+  ABGR4Unorm          = 52,
+  A1BGR5Unorm         = 53,
 };
 
 enum class AcTextureType : uint8_t {
@@ -209,6 +242,7 @@ struct AcTextureBinding {
   uint32_t      ArrayLength   = 1;
   uint32_t      BytesPerImage = 0;
   AcTextureType Type          = AcTextureType::Tex2D;
+  uint8_t       Swizzle[4]    = {0u, 1u, 2u, 3u}; // 0=R, 1=G, 2=B, 3=A, 4=Zero, 5=One
 };
 
 struct AcBufferBinding {
@@ -259,6 +293,7 @@ struct AcDrawDesc {
   AcBlendAttachmentDesc           BlendAttachments[4];
   float                           BlendColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   AcDepthStencilDesc              DepthStencil;
+  bool                            BarrierBefore = false;
   std::vector<AcVertexAttrDesc>   VertexAttrs;
   std::vector<AcVertexLayoutDesc> VertexLayouts;
   std::vector<AcBufferBinding>    VsBuffers;

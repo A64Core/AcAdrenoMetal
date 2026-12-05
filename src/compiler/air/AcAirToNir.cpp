@@ -95,6 +95,19 @@ LlvmTypeToGlslType (llvm::Type *Ty)
   return glsl_vec4_type ();
 }
 
+const glsl_type *
+LlvmTypeToIoGlslType (llvm::Type *Ty)
+{
+  unsigned    Count  = 1u;
+  llvm::Type *Scalar = Ty;
+  if (auto *VecTy = llvm::dyn_cast<llvm::FixedVectorType> (Ty)) {
+    Count  = std::min<unsigned> (std::max<unsigned> (VecTy->getNumElements (), 1u), 4u);
+    Scalar = VecTy->getElementType ();
+  }
+  enum glsl_base_type Base = Scalar->isIntegerTy () ? GLSL_TYPE_UINT : GLSL_TYPE_FLOAT;
+  return (Count == 1u) ? glsl_scalar_type (Base) : glsl_vector_type (Base, Count);
+}
+
 unsigned
 LlvmScalarBitSize (llvm::Type *Ty)
 {
@@ -435,7 +448,7 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
       }
     }
 
-    const glsl_type *VarTy = LlvmTypeToGlslType (FieldTy);
+    const glsl_type *VarTy = LlvmTypeToIoGlslType (FieldTy);
     std::string      Name  = Out.ArgName.empty () ? ("out_" + std::to_string (i)) : Out.ArgName;
 
     if (Bindings.Stage == AcShaderStage::Vertex) {
@@ -455,10 +468,11 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
       }
     } else if (Bindings.Stage == AcShaderStage::Fragment) {
       if (Out.IsRenderTarget) {
-        // Promote half4/float4 render target outputs to vec4 float32 for uniform RB export.
-        nir_variable *Var  = nir_variable_create (mSh, nir_var_shader_out, glsl_vec4_type (), Name.c_str ());
-        Var->data.location = FRAG_RESULT_DATA0 + Out.RenderTargetIndex;
-        mOutputVars[i]     = Var;
+        // Promote half4/float4/int render target outputs to 32-bit vec4/uvec4 for uniform RB export.
+        const glsl_type *RtTy = FieldTy->getScalarType ()->isIntegerTy () ? glsl_uvec4_type () : glsl_vec4_type ();
+        nir_variable    *Var  = nir_variable_create (mSh, nir_var_shader_out, RtTy, Name.c_str ());
+        Var->data.location    = FRAG_RESULT_DATA0 + Out.RenderTargetIndex;
+        mOutputVars[i]        = Var;
       } else if (Out.IsDepth) {
         nir_variable *Var  = nir_variable_create (mSh, nir_var_shader_out, glsl_float_type (), Name.c_str ());
         Var->data.location = FRAG_RESULT_DEPTH;
@@ -546,13 +560,24 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
           mValues[LlvmArg] = EmitConstant (llvm::Constant::getNullValue (ArgTy));
           break;
         }
-        const glsl_type *VarTy = LlvmTypeToGlslType (ArgTy);
+        // A6xx VFD always fetches into 32-bit full registers; narrow to half/i16/i8 after loading.
+        const glsl_type *VarTy = LlvmTypeToIoGlslType (ArgTy);
         std::string      Name =
           ArgInfo.ArgName.empty () ? ("attr_" + std::to_string (ArgInfo.LocationIndex)) : ArgInfo.ArgName;
         nir_variable *Var  = nir_variable_create (mSh, nir_var_shader_in, VarTy, Name.c_str ());
         Var->data.location = VERT_ATTRIB_GENERIC0 + ArgInfo.LocationIndex;
         nir_def *Val       = nir_load_var (&mB, Var);
-        mValues[LlvmArg]   = AcNirVal::FromDef (Val);
+        unsigned WantBits  = LlvmScalarBitSize (ArgTy);
+        if (WantBits != Val->bit_size) {
+          if (ArgTy->getScalarType ()->isFloatingPointTy ()) {
+            Val = nir_f2fN (&mB, Val, WantBits);
+          } else if (WantBits == 1u) {
+            Val = nir_i2b (&mB, Val);
+          } else {
+            Val = nir_u2uN (&mB, Val, WantBits);
+          }
+        }
+        mValues[LlvmArg] = AcNirVal::FromDef (Val);
         break;
       }
 
@@ -561,8 +586,9 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
           mValues[LlvmArg] = EmitConstant (llvm::Constant::getNullValue (ArgTy));
           break;
         }
+        // VPC varyings and ir3 bary.f / flat.b produce 32-bit values; narrow to half/i16/i8 after loading.
         uint32_t         Slot  = Bindings.VaryingSlots[ArgInfo.Semantic];
-        const glsl_type *VarTy = LlvmTypeToGlslType (ArgTy);
+        const glsl_type *VarTy = LlvmTypeToIoGlslType (ArgTy);
         std::string      Name  = ArgInfo.ArgName.empty () ? ("in_" + std::to_string (Slot)) : ArgInfo.ArgName;
         nir_variable    *Var   = nir_variable_create (mSh, nir_var_shader_in, VarTy, Name.c_str ());
         Var->data.location     = VARYING_SLOT_VAR0 + Slot;
@@ -586,7 +612,17 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
         } else if (ArgInfo.InterpLoc == AcInterpLocation::Sample) {
           Var->data.sample = 1;
         }
-        nir_def *Val     = nir_load_var (&mB, Var);
+        nir_def *Val      = nir_load_var (&mB, Var);
+        unsigned WantBits = LlvmScalarBitSize (ArgTy);
+        if (WantBits != Val->bit_size) {
+          if (ArgTy->getScalarType ()->isFloatingPointTy ()) {
+            Val = nir_f2fN (&mB, Val, WantBits);
+          } else if (WantBits == 1u) {
+            Val = nir_i2b (&mB, Val);
+          } else {
+            Val = nir_u2uN (&mB, Val, WantBits);
+          }
+        }
         mValues[LlvmArg] = AcNirVal::FromDef (Val);
         break;
       }
@@ -3222,6 +3258,8 @@ AirToNirTranslator::EmitReturnStores (llvm::Value *RetVal, std::string *OutError
     if (D->bit_size != WantBits) {
       if (glsl_base_type_is_float (glsl_get_base_type (VarTy))) {
         D = nir_f2fN (&mB, D, WantBits);
+      } else if (D->bit_size == 1u) {
+        D = nir_b2iN (&mB, D, WantBits);
       } else {
         D = nir_u2uN (&mB, D, WantBits);
       }

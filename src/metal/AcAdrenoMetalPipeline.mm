@@ -68,6 +68,30 @@
 // AcAdrenoMetalRenderPipelineState
 // ============================================================================
 
+namespace {
+
+// Converts MTLColorWriteMask (R=8, G=4, B=2, A=1) to Adreno RB_MRT_CONTROL_COMPONENT_ENABLE (R=1, G=2, B=4, A=8).
+uint8_t
+AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
+{
+  uint8_t Out = 0u;
+  if ((Mask & MTLColorWriteMaskRed) != 0u) {
+    Out |= 0x1u;
+  }
+  if ((Mask & MTLColorWriteMaskGreen) != 0u) {
+    Out |= 0x2u;
+  }
+  if ((Mask & MTLColorWriteMaskBlue) != 0u) {
+    Out |= 0x4u;
+  }
+  if ((Mask & MTLColorWriteMaskAlpha) != 0u) {
+    Out |= 0x8u;
+  }
+  return Out;
+}
+
+} // namespace
+
 @implementation AcAdrenoMetalRenderPipelineState {
   std::shared_ptr<AcAdreno::AcCompiledShader> _vertexShader;
   std::shared_ptr<AcAdreno::AcCompiledShader> _fragmentShader;
@@ -126,15 +150,15 @@
       Desc.AlphaSrc  = AcAdreno::AcBlendFactorFromMtl (Att.sourceAlphaBlendFactor);
       Desc.AlphaDst  = AcAdreno::AcBlendFactorFromMtl (Att.destinationAlphaBlendFactor);
       Desc.AlphaOp   = AcAdreno::AcBlendOpFromMtl (Att.alphaBlendOperation);
-      Desc.WriteMask = static_cast<uint8_t> (Att.writeMask & 0xFu);
+      Desc.WriteMask = AcColorWriteMaskFromMtl (Att.writeMask);
     }
     _blendAttachments[rt] = Desc;
   }
 
   MTLRenderPipelineColorAttachmentDescriptor *Att0 = descriptor.colorAttachments[0];
   _blendEnable                                     = (Att0 != nil) ? Att0.blendingEnabled : NO;
-  _writeMask         = (Att0 != nil) ? static_cast<uint8_t> (Att0.writeMask & 0xFu) : 0xFu;
-  _color0PixelFormat = (Att0 != nil) ? Att0.pixelFormat : MTLPixelFormatBGRA8Unorm;
+  _writeMask                                       = (Att0 != nil) ? AcColorWriteMaskFromMtl (Att0.writeMask) : 0xFu;
+  _color0PixelFormat                               = (Att0 != nil) ? Att0.pixelFormat : MTLPixelFormatBGRA8Unorm;
 
   MTLVertexDescriptor *Vd = descriptor.vertexDescriptor;
   if (Vd != nil) {
