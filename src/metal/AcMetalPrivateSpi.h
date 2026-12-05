@@ -104,6 +104,23 @@
 @property (readonly) NSString       *name;
 @property (readonly) MTLFunctionType functionType;
 - (dispatch_data_t)bitcodeData;
+- (dispatch_data_t)reflectionData;
+@end
+
+@interface MTLRenderPipelineReflection (AcMetalReflectionSPI)
+- (instancetype)initWithVertexData:(dispatch_data_t)vertexData
+                      fragmentData:(dispatch_data_t)fragmentData
+        serializedVertexDescriptor:(dispatch_data_t)serializedVertexDescriptor
+                            device:(id<MTLDevice>)device
+                           options:(MTLPipelineOption)options
+                             flags:(uint64_t)flags;
+@end
+
+@interface MTLComputePipelineReflection (AcMetalReflectionSPI)
+- (instancetype)initWithSerializedData:(dispatch_data_t)serializedData
+                                device:(id<MTLDevice>)device
+                               options:(MTLPipelineOption)options
+                                 flags:(uint64_t)flags;
 @end
 
 static inline void

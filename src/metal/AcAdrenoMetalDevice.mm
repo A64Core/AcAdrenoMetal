@@ -1500,11 +1500,36 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
                                                              error:(NSError **)error
 {
-  (void)options;
   if (reflection != nullptr) {
     *reflection = nil;
   }
-  return [[AcAdrenoMetalRenderPipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+  id<MTLRenderPipelineState> Pso = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+  if ((Pso != nil) && (reflection != nullptr) && (options != MTLPipelineOptionNone)) {
+    dispatch_data_t VsRefl = nil;
+    dispatch_data_t FsRefl = nil;
+    id              VsFn   = descriptor.vertexFunction;
+    id              FsFn   = descriptor.fragmentFunction;
+    if ((VsFn != nil) && [VsFn respondsToSelector:@selector (reflectionData)]) {
+      VsRefl = [static_cast<_MTLFunction *> (VsFn) reflectionData];
+    }
+    if ((FsFn != nil) && [FsFn respondsToSelector:@selector (reflectionData)]) {
+      FsRefl = [static_cast<_MTLFunction *> (FsFn) reflectionData];
+    }
+    if ((VsRefl != nil) || (FsRefl != nil)) {
+      Class ReflCls = objc_getClass ("MTLRenderPipelineReflectionInternal");
+      SEL   InitSel = @selector (initWithVertexData:fragmentData:serializedVertexDescriptor:device:options:flags:);
+      if ((ReflCls != Nil) && [ReflCls instancesRespondToSelector:InitSel]) {
+        MTLRenderPipelineReflection *Obj = [[ReflCls alloc] initWithVertexData:VsRefl
+                                                                  fragmentData:FsRefl
+                                                    serializedVertexDescriptor:nil
+                                                                        device:self
+                                                                       options:options
+                                                                         flags:0ULL];
+        *reflection                      = Obj;
+      }
+    }
+  }
+  return Pso;
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
@@ -1550,11 +1575,29 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
                                                             (MTLAutoreleasedComputePipelineReflection *)reflection
                                                                error:(NSError **)error
 {
-  (void)options;
   if (reflection != nullptr) {
     *reflection = nil;
   }
-  return [[AcAdrenoMetalComputePipelineState alloc] initWithDevice:self descriptor:descriptor error:error];
+  id<MTLComputePipelineState> Pso = [self newComputePipelineStateWithDescriptor:descriptor error:error];
+  if ((Pso != nil) && (reflection != nullptr) && (options != MTLPipelineOptionNone)) {
+    dispatch_data_t CsRefl = nil;
+    id              CsFn   = descriptor.computeFunction;
+    if ((CsFn != nil) && [CsFn respondsToSelector:@selector (reflectionData)]) {
+      CsRefl = [static_cast<_MTLFunction *> (CsFn) reflectionData];
+    }
+    if (CsRefl != nil) {
+      Class ReflCls = objc_getClass ("MTLComputePipelineReflectionInternal");
+      SEL   InitSel = @selector (initWithSerializedData:device:options:flags:);
+      if ((ReflCls != Nil) && [ReflCls instancesRespondToSelector:InitSel]) {
+        MTLComputePipelineReflection *Obj = [[ReflCls alloc] initWithSerializedData:CsRefl
+                                                                             device:self
+                                                                            options:options
+                                                                              flags:0ULL];
+        *reflection                       = Obj;
+      }
+    }
+  }
+  return Pso;
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor
