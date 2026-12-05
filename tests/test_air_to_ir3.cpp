@@ -296,6 +296,99 @@ entry:
     printf ("PASS: synthetic %-14s -> %3zu dwords, fullreg=%u, halfreg=%u, constlen=%u\n", C.Name,
             Out.IsaDwords.size (), Out.FullRegCount, Out.HalfRegCount, Out.ConstLenVec4);
   }
+
+  // 6. Visible/linked function reference resolution (custom_fn.MTL_VISIBLE_FN_REF) by EntryName and GroupName.
+  static const char kCallerFsIr[] = R"IR(
+declare <4 x float> @custom_fn.MTL_VISIBLE_FN_REF(<4 x float>)
+
+define <4 x float> @linked_fs(<4 x float> %col) {
+entry:
+  %out = call <4 x float> @custom_fn.MTL_VISIBLE_FN_REF(<4 x float> %col)
+  ret <4 x float> %out
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @linked_fs, !1, !2}
+!1 = !{!3}
+!2 = !{!4}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"air.arg_name", !"col", !"air.arg_type_name", !"float4", !"air.center", !"air.perspective"}
+)IR";
+
+  static const char kCalleeDirectIr[] = R"IR(
+define <4 x float> @custom_fn(<4 x float> %in) {
+entry:
+  %scaled = fmul <4 x float> %in, <float 0.5, float 0.5, float 0.5, float 1.0>
+  ret <4 x float> %scaled
+}
+)IR";
+
+  static const char kCalleeGroupIr[] = R"IR(
+define <4 x float> @tint_kernel(<4 x float> %in) {
+entry:
+  %tinted = fadd <4 x float> %in, <float 0.1, float 0.2, float 0.3, float 0.0>
+  ret <4 x float> %tinted
+}
+)IR";
+
+  std::vector<uint8_t> CallerBc;
+  std::vector<uint8_t> DirectBc;
+  std::vector<uint8_t> GroupBc;
+  if (!AssembleIr (kCallerFsIr, CallerBc) || !AssembleIr (kCalleeDirectIr, DirectBc) ||
+      !AssembleIr (kCalleeGroupIr, GroupBc)) {
+    return false;
+  }
+
+  {
+    AcAdreno::AcCompileOptions      Opts;
+    AcAdreno::AcLinkedFunctionInput Lf;
+    Lf.BitcodeData = DirectBc.data ();
+    Lf.BitcodeSize = DirectBc.size ();
+    Lf.EntryName   = "custom_fn";
+    Opts.LinkedFunctions.push_back (Lf);
+
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (CallerBc.data (), CallerBc.size (), "linked_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic linked_fs (EntryName): %s\n", Err.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic linked_fs (EntryName) -> %3zu dwords\n", Out.IsaDwords.size ());
+  }
+
+  {
+    AcAdreno::AcCompileOptions      Opts;
+    AcAdreno::AcLinkedFunctionInput Lf;
+    Lf.BitcodeData = GroupBc.data ();
+    Lf.BitcodeSize = GroupBc.size ();
+    Lf.EntryName   = "tint_kernel";
+    Lf.GroupName   = "custom_fn";
+    Opts.LinkedFunctions.push_back (Lf);
+
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (CallerBc.data (), CallerBc.size (), "linked_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic linked_fs (GroupName): %s\n", Err.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic linked_fs (GroupName) -> %3zu dwords\n", Out.IsaDwords.size ());
+  }
+
+  {
+    AcAdreno::AcCompileOptions Opts;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (Compiler.CompileAirBitcode (CallerBc.data (), CallerBc.size (), "linked_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic linked_fs unexpectedly succeeded without linked functions\n");
+      return false;
+    }
+    if (Err.find ("Unresolved visible function 'custom_fn.MTL_VISIBLE_FN_REF'") == std::string::npos) {
+      fprintf (stderr, "FAIL: unexpected unresolved visible function error: %s\n", Err.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic linked_fs (missing diagnostic): %s\n", Err.c_str ());
+  }
+
   return true;
 }
 

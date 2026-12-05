@@ -31,8 +31,14 @@
 
   AcAdreno::AcCompileOptions Opts;
   Opts.AirOptions.VariableWorkgroupSize = true;
+  MTLLinkedFunctions *LinkedFns =
+    [descriptor respondsToSelector:@selector (linkedFunctions)] ? descriptor.linkedFunctions : nil;
   std::string Err;
-  if (![device compileFunction:descriptor.computeFunction options:Opts outShader:&_compiledShader outError:&Err]) {
+  if (![device compileFunction:descriptor.computeFunction
+               linkedFunctions:LinkedFns
+                       options:Opts
+                     outShader:&_compiledShader
+                      outError:&Err]) {
     if (error != nullptr) {
       *error = AcAdreno::AcMakeMetalError (2, "Compute shader compilation failed: " + Err);
     }
@@ -120,8 +126,14 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
   }
 
   AcAdreno::AcCompileOptions VsOpts;
-  std::string                Err;
-  if (![device compileFunction:descriptor.vertexFunction options:VsOpts outShader:&_vertexShader outError:&Err]) {
+  MTLLinkedFunctions        *VsLinked =
+    [descriptor respondsToSelector:@selector (vertexLinkedFunctions)] ? descriptor.vertexLinkedFunctions : nil;
+  std::string Err;
+  if (![device compileFunction:descriptor.vertexFunction
+               linkedFunctions:VsLinked
+                       options:VsOpts
+                     outShader:&_vertexShader
+                      outError:&Err]) {
     if (error != nullptr) {
       *error = AcAdreno::AcMakeMetalError (2, "Vertex shader compilation failed: " + Err);
     }
@@ -131,7 +143,13 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
   if (descriptor.fragmentFunction != nil) {
     AcAdreno::AcCompileOptions FsOpts;
     FsOpts.AirOptions.ExternalVaryingSlots = &_vertexShader->Bindings.VaryingSlots;
-    if (![device compileFunction:descriptor.fragmentFunction options:FsOpts outShader:&_fragmentShader outError:&Err]) {
+    MTLLinkedFunctions *FsLinked =
+      [descriptor respondsToSelector:@selector (fragmentLinkedFunctions)] ? descriptor.fragmentLinkedFunctions : nil;
+    if (![device compileFunction:descriptor.fragmentFunction
+                 linkedFunctions:FsLinked
+                         options:FsOpts
+                       outShader:&_fragmentShader
+                        outError:&Err]) {
       if (error != nullptr) {
         *error = AcAdreno::AcMakeMetalError (3, "Fragment shader compilation failed: " + Err);
       }

@@ -26,6 +26,7 @@ llvm_map_components_to_libnames(AC_LLVM_LIBS
   core
   bitreader
   bitwriter
+  linker
   support
   irreader
   passes

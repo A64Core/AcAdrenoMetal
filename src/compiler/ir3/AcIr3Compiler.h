@@ -92,8 +92,9 @@ struct AcCompiledShader {
 };
 
 struct AcCompileOptions {
-  AcAirToNirOptions AirOptions;
-  bool              CaptureDisassembly = false;
+  AcAirToNirOptions                  AirOptions;
+  std::vector<AcLinkedFunctionInput> LinkedFunctions;
+  bool                               CaptureDisassembly = false;
 };
 
 class AcIr3Compiler {

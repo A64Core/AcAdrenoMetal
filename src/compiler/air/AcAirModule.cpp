@@ -18,6 +18,7 @@
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
@@ -260,7 +261,8 @@ AcAirModule::DecodeSamplerStateBits (uint64_t RawBits, uint32_t Slot, const std:
 
 bool
 AcAirModule::LoadAndPreprocess (const uint8_t *BitcodeData, size_t BitcodeSize, const std::string &ExpectedEntryName,
-                                const AcFunctionConstantMap *FuncConstants, std::string *OutError)
+                                const AcFunctionConstantMap *FuncConstants, std::string *OutError,
+                                const std::vector<AcLinkedFunctionInput> *LinkedFunctions)
 {
   mEntryFunc = nullptr;
   mBindings  = AcShaderBindingMap{};
@@ -284,6 +286,10 @@ AcAirModule::LoadAndPreprocess (const uint8_t *BitcodeData, size_t BitcodeSize, 
 
   mModule = std::move (*Parsed);
 
+  if (!LinkVisibleFunctions (LinkedFunctions, OutError)) {
+    return false;
+  }
+
   if (!ParseAirMetadata (ExpectedEntryName, OutError)) {
     return false;
   }
@@ -306,6 +312,355 @@ AcAirModule::LoadAndPreprocess (const uint8_t *BitcodeData, size_t BitcodeSize, 
   RunCleanupPasses ();
 
   FinalizeUboLayout ();
+  return true;
+}
+
+namespace {
+
+constexpr llvm::StringLiteral kVisibleFnRefSuffix (".MTL_VISIBLE_FN_REF");
+
+bool
+MatchesVisibleBaseName (llvm::StringRef Candidate, llvm::StringRef RefBase)
+{
+  if (Candidate == RefBase) {
+    return true;
+  }
+  std::string MangledPrefix = "_Z" + std::to_string (RefBase.size ()) + RefBase.str ();
+  if (Candidate.starts_with (MangledPrefix)) {
+    return true;
+  }
+  if (Candidate.starts_with ("_ZN")) {
+    std::string LenPrefixed = std::to_string (RefBase.size ()) + RefBase.str ();
+    if (Candidate.find (LenPrefixed) != llvm::StringRef::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool
+AreTypesLinkCompatible (llvm::Type *CallTy, llvm::Type *DefTy)
+{
+  if (CallTy == DefTy) {
+    return true;
+  }
+  if (CallTy->isPointerTy () && DefTy->isPointerTy ()) {
+    return true;
+  }
+  return false;
+}
+
+bool
+AreSignaturesLinkCompatible (const llvm::FunctionType *CallTy, const llvm::FunctionType *DefTy)
+{
+  if ((CallTy == nullptr) || (DefTy == nullptr)) {
+    return false;
+  }
+  if (CallTy->getNumParams () != DefTy->getNumParams ()) {
+    return false;
+  }
+  if (!AreTypesLinkCompatible (CallTy->getReturnType (), DefTy->getReturnType ())) {
+    return false;
+  }
+  for (unsigned i = 0; i < CallTy->getNumParams (); ++i) {
+    if (!AreTypesLinkCompatible (CallTy->getParamType (i), DefTy->getParamType (i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+llvm::Function *
+FindTargetFunctionInModule (llvm::Module &Mod, llvm::StringRef PreferName, llvm::StringRef RefBase,
+                            const llvm::FunctionType *CallTy)
+{
+  if (!PreferName.empty ()) {
+    if (llvm::Function *Exact = Mod.getFunction (PreferName)) {
+      if (!Exact->isDeclaration () && AreSignaturesLinkCompatible (CallTy, Exact->getFunctionType ())) {
+        return Exact;
+      }
+    }
+  }
+
+  for (llvm::Function &Fn : Mod) {
+    if (!Fn.isDeclaration () && (Fn.getName () == RefBase) &&
+        AreSignaturesLinkCompatible (CallTy, Fn.getFunctionType ())) {
+      return &Fn;
+    }
+  }
+
+  for (llvm::Function &Fn : Mod) {
+    if (!Fn.isDeclaration () &&
+        ((!PreferName.empty () && MatchesVisibleBaseName (Fn.getName (), PreferName)) ||
+         MatchesVisibleBaseName (Fn.getName (), RefBase)) &&
+        AreSignaturesLinkCompatible (CallTy, Fn.getFunctionType ())) {
+      return &Fn;
+    }
+  }
+
+  llvm::Function *SingleCompat = nullptr;
+  unsigned        CompatCount  = 0u;
+  for (llvm::Function &Fn : Mod) {
+    if (!Fn.isDeclaration () && !Fn.getName ().starts_with ("llvm.") && !Fn.getName ().starts_with ("air.") &&
+        AreSignaturesLinkCompatible (CallTy, Fn.getFunctionType ())) {
+      SingleCompat = &Fn;
+      ++CompatCount;
+    }
+  }
+  return (CompatCount == 1u) ? SingleCompat : nullptr;
+}
+
+bool
+RewriteDeclCallsToTarget (llvm::Function *Decl, llvm::Function *Target)
+{
+  if (Decl->getFunctionType () == Target->getFunctionType ()) {
+    Decl->replaceAllUsesWith (Target);
+    if (Decl->use_empty ()) {
+      Decl->eraseFromParent ();
+    }
+    return true;
+  }
+
+  llvm::SmallVector<llvm::CallBase *, 8> CallSites;
+  for (llvm::User *U : Decl->users ()) {
+    if (auto *Cb = llvm::dyn_cast<llvm::CallBase> (U)) {
+      if (Cb->getCalledFunction () == Decl) {
+        CallSites.push_back (Cb);
+      }
+    }
+  }
+
+  llvm::FunctionType *TargetTy = Target->getFunctionType ();
+  for (llvm::CallBase *Cb : CallSites) {
+    llvm::IRBuilder<>                   Builder (Cb);
+    llvm::SmallVector<llvm::Value *, 8> Args;
+    Args.reserve (Cb->arg_size ());
+    for (unsigned i = 0; i < Cb->arg_size (); ++i) {
+      llvm::Value *Arg = Cb->getArgOperand (i);
+      llvm::Type  *Dst = TargetTy->getParamType (i);
+      if (Arg->getType () != Dst) {
+        if (Arg->getType ()->isPointerTy () && Dst->isPointerTy ()) {
+          Arg = Builder.CreateAddrSpaceCast (Arg, Dst);
+        } else {
+          return false;
+        }
+      }
+      Args.push_back (Arg);
+    }
+
+    llvm::CallInst *NewCall = Builder.CreateCall (Target, Args);
+    NewCall->setCallingConv (Target->getCallingConv ());
+    llvm::Value *Result = NewCall;
+    if (!Cb->getType ()->isVoidTy () && (Result->getType () != Cb->getType ())) {
+      if (Result->getType ()->isPointerTy () && Cb->getType ()->isPointerTy ()) {
+        Result = Builder.CreateAddrSpaceCast (Result, Cb->getType ());
+      } else {
+        NewCall->eraseFromParent ();
+        return false;
+      }
+    }
+    Cb->replaceAllUsesWith (Result);
+    Cb->eraseFromParent ();
+  }
+
+  if (Decl->use_empty ()) {
+    Decl->eraseFromParent ();
+  }
+  return true;
+}
+
+std::string
+FormatLinkedSummary (const std::vector<AcLinkedFunctionInput> *LinkedFunctions)
+{
+  if ((LinkedFunctions == nullptr) || LinkedFunctions->empty ()) {
+    return "linked=0: []";
+  }
+  std::string Out = "linked=" + std::to_string (LinkedFunctions->size ()) + ": [";
+  for (size_t i = 0; i < LinkedFunctions->size (); ++i) {
+    if (i > 0u) {
+      Out += ", ";
+    }
+    const auto &Lf = (*LinkedFunctions)[i];
+    if (!Lf.GroupName.empty ()) {
+      Out += Lf.GroupName + "->";
+    }
+    Out += Lf.EntryName.empty () ? "<unnamed>" : Lf.EntryName;
+  }
+  Out += "]";
+  return Out;
+}
+
+} // namespace
+
+bool
+AcAirModule::LinkVisibleFunctions (const std::vector<AcLinkedFunctionInput> *LinkedFunctions, std::string *OutError)
+{
+  constexpr unsigned kMaxLinkRounds = 16u;
+  uint32_t           LinkedCounter  = 0u;
+
+  for (unsigned Round = 0; Round < kMaxLinkRounds; ++Round) {
+    llvm::SmallVector<llvm::Function *, 8> RefDecls;
+    for (llvm::Function &Fn : *mModule) {
+      if (Fn.isDeclaration () && !Fn.use_empty () && Fn.getName ().ends_with (kVisibleFnRefSuffix)) {
+        RefDecls.push_back (&Fn);
+      }
+    }
+
+    if (RefDecls.empty ()) {
+      return true;
+    }
+
+    bool Progress = false;
+    for (llvm::Function *Decl : RefDecls) {
+      llvm::StringRef     FullName = Decl->getName ();
+      llvm::StringRef     RefBase  = FullName.drop_back (kVisibleFnRefSuffix.size ());
+      llvm::FunctionType *CallTy   = Decl->getFunctionType ();
+
+      // Priority 1: definition already present in the main module.
+      llvm::Function *LocalTarget = nullptr;
+      for (llvm::Function &Fn : *mModule) {
+        if (!Fn.isDeclaration () && MatchesVisibleBaseName (Fn.getName (), RefBase) &&
+            AreSignaturesLinkCompatible (CallTy, Fn.getFunctionType ())) {
+          LocalTarget = &Fn;
+          break;
+        }
+      }
+      if (LocalTarget != nullptr) {
+        if (!RewriteDeclCallsToTarget (Decl, LocalTarget)) {
+          SetErr (OutError, "Failed to rewrite visible function call '" + FullName.str () + "'");
+          return false;
+        }
+        Progress = true;
+        continue;
+      }
+
+      if ((LinkedFunctions == nullptr) || LinkedFunctions->empty ()) {
+        SetErr (OutError, "Unresolved visible function '" + FullName.str () + "' (" +
+                            FormatLinkedSummary (LinkedFunctions) + ")");
+        return false;
+      }
+
+      // Build candidate order across LinkedFunctions: group match -> exact/mangled entry match -> remaining.
+      std::vector<size_t> Order;
+      std::vector<bool>   Added (LinkedFunctions->size (), false);
+      auto                PushIndex = [&] (size_t Idx) {
+        if (!Added[Idx]) {
+          Added[Idx] = true;
+          Order.push_back (Idx);
+        }
+      };
+
+      for (size_t i = 0; i < LinkedFunctions->size (); ++i) {
+        if ((*LinkedFunctions)[i].GroupName == RefBase) {
+          PushIndex (i);
+        }
+      }
+      for (size_t i = 0; i < LinkedFunctions->size (); ++i) {
+        if (MatchesVisibleBaseName ((*LinkedFunctions)[i].EntryName, RefBase)) {
+          PushIndex (i);
+        }
+      }
+      for (size_t i = 0; i < LinkedFunctions->size (); ++i) {
+        PushIndex (i);
+      }
+
+      std::unique_ptr<llvm::Module> ChosenSubMod;
+      llvm::Function               *ChosenFn = nullptr;
+
+      for (size_t Idx : Order) {
+        const auto &Lf = (*LinkedFunctions)[Idx];
+        if ((Lf.BitcodeData == nullptr) || (Lf.BitcodeSize < 4u)) {
+          continue;
+        }
+        llvm::StringRef SubRef (reinterpret_cast<const char *> (Lf.BitcodeData), Lf.BitcodeSize);
+        auto            SubBuf = llvm::MemoryBuffer::getMemBufferCopy (SubRef, "air_linked_module");
+        llvm::Expected<std::unique_ptr<llvm::Module>> SubParsed =
+          llvm::parseBitcodeFile (SubBuf->getMemBufferRef (), *mContext);
+        if (!SubParsed) {
+          llvm::consumeError (SubParsed.takeError ());
+          continue;
+        }
+        std::unique_ptr<llvm::Module> SubMod    = std::move (*SubParsed);
+        llvm::Function               *Candidate = FindTargetFunctionInModule (*SubMod, Lf.EntryName, RefBase, CallTy);
+        if (Candidate != nullptr) {
+          // Require either name/group match or a single unambiguous linked function.
+          bool ExplicitMatch = (Lf.GroupName == RefBase) || MatchesVisibleBaseName (Lf.EntryName, RefBase) ||
+                               MatchesVisibleBaseName (Candidate->getName (), RefBase) ||
+                               (LinkedFunctions->size () == 1u);
+          if (ExplicitMatch) {
+            ChosenSubMod = std::move (SubMod);
+            ChosenFn     = Candidate;
+            break;
+          }
+          if (ChosenFn == nullptr) {
+            ChosenSubMod = std::move (SubMod);
+            ChosenFn     = Candidate;
+          }
+        }
+      }
+
+      if (!ChosenSubMod || (ChosenFn == nullptr)) {
+        SetErr (OutError, "Unresolved visible function '" + FullName.str () + "' (" +
+                            FormatLinkedSummary (LinkedFunctions) + ")");
+        return false;
+      }
+
+      // Isolate sub-module symbols so llvm::Linker never collides with the main shader module.
+      std::string UniqueName = "__ac_linked_" + std::to_string (LinkedCounter++) + "_" + RefBase.str ();
+      ChosenFn->setName (UniqueName);
+      ChosenFn->setLinkage (llvm::GlobalValue::ExternalLinkage);
+      ChosenFn->setDSOLocal (false);
+
+      for (llvm::Function &Fn : *ChosenSubMod) {
+        if ((&Fn != ChosenFn) && !Fn.isDeclaration () && !Fn.getName ().starts_with ("llvm.") &&
+            !Fn.getName ().starts_with ("air.")) {
+          Fn.setLinkage (llvm::GlobalValue::InternalLinkage);
+        }
+      }
+      for (llvm::GlobalVariable &Gv : ChosenSubMod->globals ()) {
+        if (!Gv.isDeclaration () && !Gv.getName ().starts_with ("llvm.") &&
+            (Gv.getSection () != "air.fc_initializer")) {
+          Gv.setLinkage (llvm::GlobalValue::InternalLinkage);
+        }
+      }
+
+      static const char *kStageMdNames[] = {"air.vertex", "air.fragment", "air.kernel"};
+      for (const char *MdName : kStageMdNames) {
+        if (llvm::NamedMDNode *Nmd = ChosenSubMod->getNamedMetadata (MdName)) {
+          ChosenSubMod->eraseNamedMetadata (Nmd);
+        }
+      }
+
+      if (llvm::Linker::linkModules (*mModule, std::move (ChosenSubMod))) {
+        SetErr (OutError, "LLVM linkModules failed while resolving '" + FullName.str () + "'");
+        return false;
+      }
+
+      llvm::Function *LinkedTarget = mModule->getFunction (UniqueName);
+      if ((LinkedTarget == nullptr) || LinkedTarget->isDeclaration ()) {
+        SetErr (OutError, "Linked visible function missing after linkModules: '" + UniqueName + "'");
+        return false;
+      }
+      LinkedTarget->setLinkage (llvm::GlobalValue::InternalLinkage);
+
+      if (!RewriteDeclCallsToTarget (Decl, LinkedTarget)) {
+        SetErr (OutError, "Failed to rewrite visible function call '" + FullName.str () + "'");
+        return false;
+      }
+      Progress = true;
+    }
+
+    if (!Progress) {
+      break;
+    }
+  }
+
+  for (const llvm::Function &Fn : *mModule) {
+    if (Fn.isDeclaration () && !Fn.use_empty () && Fn.getName ().ends_with (kVisibleFnRefSuffix)) {
+      SetErr (OutError, "Visible function linking exceeded max rounds for '" + Fn.getName ().str () + "'");
+      return false;
+    }
+  }
   return true;
 }
 

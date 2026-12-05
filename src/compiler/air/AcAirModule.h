@@ -176,14 +176,23 @@ struct AcFunctionConstantValue {
 
 using AcFunctionConstantMap = std::unordered_map<uint32_t, AcFunctionConstantValue>;
 
+struct AcLinkedFunctionInput {
+  const uint8_t *BitcodeData = nullptr;
+  size_t         BitcodeSize = 0;
+  std::string    EntryName;
+  std::string    GroupName;
+};
+
 class AcAirModule {
 public:
   AcAirModule () = default;
 
-  // Parses raw AIR LLVM bitcode (0x0B17C0DE wrapper or raw BC), specializes function constants,
-  // evaluates static initializers, force-inlines internal helpers, and extracts bindings.
+  // Parses raw AIR LLVM bitcode (0x0B17C0DE wrapper or raw BC), links visible/private functions,
+  // specializes function constants, evaluates static initializers, force-inlines internal helpers,
+  // and extracts bindings.
   bool LoadAndPreprocess (const uint8_t *BitcodeData, size_t BitcodeSize, const std::string &ExpectedEntryName = "",
-                          const AcFunctionConstantMap *FuncConstants = nullptr, std::string *OutError = nullptr);
+                          const AcFunctionConstantMap *FuncConstants = nullptr, std::string *OutError = nullptr,
+                          const std::vector<AcLinkedFunctionInput> *LinkedFunctions = nullptr);
 
   llvm::Module *GetModule () const
   {
@@ -209,6 +218,7 @@ public:
   static AcAirSamplerDesc DecodeSamplerStateBits (uint64_t RawBits, uint32_t Slot, const std::string &Name);
 
 private:
+  bool LinkVisibleFunctions (const std::vector<AcLinkedFunctionInput> *LinkedFunctions, std::string *OutError);
   bool ParseAirMetadata (const std::string &ExpectedEntryName, std::string *OutError);
   bool SpecializeFunctionConstants (const AcFunctionConstantMap *FuncConstants);
   void EvaluateStaticInitializers ();

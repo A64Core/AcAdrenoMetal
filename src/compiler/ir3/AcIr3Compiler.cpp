@@ -204,7 +204,8 @@ AcIr3Compiler::CompileAirBitcode (const uint8_t *BitcodeData, size_t BitcodeSize
                                   AcCompiledShader *OutShader, std::string *OutError)
 {
   AcAirModule AirMod;
-  if (!AirMod.LoadAndPreprocess (BitcodeData, BitcodeSize, EntryName, FuncConstants, OutError)) {
+  const auto *LinkedPtr = Options.LinkedFunctions.empty () ? nullptr : &Options.LinkedFunctions;
+  if (!AirMod.LoadAndPreprocess (BitcodeData, BitcodeSize, EntryName, FuncConstants, OutError, LinkedPtr)) {
     return false;
   }
   return CompileAirModule (AirMod, Options, OutShader, OutError);

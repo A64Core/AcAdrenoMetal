@@ -839,6 +839,15 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
               outShader:(std::shared_ptr<AcAdreno::AcCompiledShader> *)outShader
                outError:(std::string *)outError
 {
+  return [self compileFunction:fn linkedFunctions:nil options:options outShader:outShader outError:outError];
+}
+
+- (bool)compileFunction:(id<MTLFunction>)fn
+        linkedFunctions:(MTLLinkedFunctions *)linkedFunctions
+                options:(const AcAdreno::AcCompileOptions &)options
+              outShader:(std::shared_ptr<AcAdreno::AcCompiledShader> *)outShader
+               outError:(std::string *)outError
+{
   if ((fn == nil) || (outShader == nullptr)) {
     if (outError != nullptr) {
       *outError = "Null MTLFunction or output shader pointer";
@@ -865,16 +874,82 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
     return false;
   }
 
+  AcAdreno::AcCompileOptions   EffectiveOpts = options;
+  std::vector<dispatch_data_t> LinkedMapped;
+  auto                         AppendLinkedFn = [&] (id<MTLFunction> Lfn, const std::string &GroupName) {
+    if (Lfn == nil) {
+      return;
+    }
+    _MTLFunction   *LPriv = reinterpret_cast<_MTLFunction *> (Lfn);
+    dispatch_data_t LBc   = [LPriv bitcodeData];
+    if (LBc == nullptr) {
+      return;
+    }
+    const void     *LPtr  = nullptr;
+    size_t          LSize = 0;
+    dispatch_data_t LMap  = dispatch_data_create_map (LBc, &LPtr, &LSize);
+    if ((LMap == nullptr) || (LPtr == nullptr) || (LSize == 0u)) {
+      return;
+    }
+    LinkedMapped.push_back (LMap);
+    AcAdreno::AcLinkedFunctionInput Item;
+    Item.BitcodeData = static_cast<const uint8_t *> (LPtr);
+    Item.BitcodeSize = LSize;
+    Item.EntryName   = (Lfn.name != nil) ? std::string ([Lfn.name UTF8String]) : std::string ();
+    Item.GroupName   = GroupName;
+    EffectiveOpts.LinkedFunctions.push_back (std::move (Item));
+  };
+
+  if (linkedFunctions != nil) {
+    if ([linkedFunctions respondsToSelector:@selector (functions)]) {
+      for (id<MTLFunction> Lfn in linkedFunctions.functions) {
+        AppendLinkedFn (Lfn, std::string ());
+      }
+    }
+    if ([linkedFunctions respondsToSelector:@selector (privateFunctions)]) {
+      for (id<MTLFunction> Lfn in linkedFunctions.privateFunctions) {
+        AppendLinkedFn (Lfn, std::string ());
+      }
+    }
+    if ([linkedFunctions respondsToSelector:@selector (binaryFunctions)]) {
+      for (id<MTLFunction> Lfn in linkedFunctions.binaryFunctions) {
+        AppendLinkedFn (Lfn, std::string ());
+      }
+    }
+    if ([linkedFunctions respondsToSelector:@selector (groups)]) {
+      NSDictionary<NSString *, NSArray<id<MTLFunction>> *> *Groups = linkedFunctions.groups;
+      for (NSString *GroupKey in Groups) {
+        std::string GroupStr = (GroupKey != nil) ? std::string ([GroupKey UTF8String]) : std::string ();
+        for (id<MTLFunction> Lfn in Groups[GroupKey]) {
+          AppendLinkedFn (Lfn, GroupStr);
+        }
+      }
+    }
+  }
+
   std::string EntryName = (fn.name != nil) ? std::string ([fn.name UTF8String]) : std::string ();
   uint64_t    Key       = AcAdreno::Fnv1aHash (RawPtr, RawSize);
   Key                   = AcAdreno::Fnv1aHash (EntryName.data (), EntryName.size (), Key);
-  uint32_t VarWgFlag    = options.AirOptions.VariableWorkgroupSize ? 1u : 0u;
+  uint32_t VarWgFlag    = EffectiveOpts.AirOptions.VariableWorkgroupSize ? 1u : 0u;
   Key                   = AcAdreno::Fnv1aHash (&VarWgFlag, sizeof (VarWgFlag), Key);
-  if (options.AirOptions.ExternalVaryingSlots != nullptr) {
-    for (const auto &Kv : *options.AirOptions.ExternalVaryingSlots) {
+  if (EffectiveOpts.AirOptions.ExternalVaryingSlots != nullptr) {
+    for (const auto &Kv : *EffectiveOpts.AirOptions.ExternalVaryingSlots) {
       Key = AcAdreno::Fnv1aHash (Kv.first.data (), Kv.first.size (), Key);
       Key = AcAdreno::Fnv1aHash (&Kv.second, sizeof (Kv.second), Key);
     }
+  }
+  uint32_t LinkedCount = static_cast<uint32_t> (EffectiveOpts.LinkedFunctions.size ());
+  Key                  = AcAdreno::Fnv1aHash (&LinkedCount, sizeof (LinkedCount), Key);
+  for (const auto &Lf : EffectiveOpts.LinkedFunctions) {
+    uint64_t GLen = Lf.GroupName.size ();
+    uint64_t ELen = Lf.EntryName.size ();
+    uint64_t BLen = Lf.BitcodeSize;
+    Key           = AcAdreno::Fnv1aHash (&GLen, sizeof (GLen), Key);
+    Key           = AcAdreno::Fnv1aHash (Lf.GroupName.data (), Lf.GroupName.size (), Key);
+    Key           = AcAdreno::Fnv1aHash (&ELen, sizeof (ELen), Key);
+    Key           = AcAdreno::Fnv1aHash (Lf.EntryName.data (), Lf.EntryName.size (), Key);
+    Key           = AcAdreno::Fnv1aHash (&BLen, sizeof (BLen), Key);
+    Key           = AcAdreno::Fnv1aHash (Lf.BitcodeData, Lf.BitcodeSize, Key);
   }
 
   std::lock_guard<std::mutex> Lock (_compilerMutex);
@@ -886,7 +961,7 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
   auto Compiled = std::make_shared<AcAdreno::AcCompiledShader> ();
   bool Ok       = _ir3Compiler->CompileAirBitcode (static_cast<const uint8_t *> (RawPtr), RawSize, EntryName, nullptr,
-                                                   options, Compiled.get (), outError);
+                                                   EffectiveOpts, Compiled.get (), outError);
   if (!Ok) {
     std::string ErrMsg = (outError != nullptr) ? *outError : "unknown";
     NSLog (@"AcAdrenoMetalDevice: shader compile FAIL '%s': %s", EntryName.c_str (), ErrMsg.c_str ());
