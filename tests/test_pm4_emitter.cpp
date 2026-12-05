@@ -429,14 +429,99 @@ keep:
   if (!ValidatePm4Stream (BlitPm4.Data (), BlitPm4.Count (), &N4, &N7, &BlitRegs)) {
     return 1;
   }
+  constexpr uint32_t kRegGrasA2dSrcXmax = 0x8402u;
+  constexpr uint32_t kRegGrasA2dSrcYmax = 0x8404u;
   if ((BlitRegs[kRegRbA2dBltCntl] != 0x06f04600u) || (BlitRegs[kRegGrasA2dBltCntl] != 0x06f04600u) ||
-      (BlitRegs[kRegSpA2dOutputInfo] != 0x0000f234u)) {
-    fprintf (stderr, "FAIL: RG16Uint A2D copy regs mismatch (rbBlt=0x%08x grasBlt=0x%08x spOut=0x%08x)\n",
-             BlitRegs[kRegRbA2dBltCntl], BlitRegs[kRegGrasA2dBltCntl], BlitRegs[kRegSpA2dOutputInfo]);
+      (BlitRegs[kRegSpA2dOutputInfo] != 0x0000f234u) || (BlitRegs[kRegGrasA2dSrcXmax] != (63u << 8)) ||
+      (BlitRegs[kRegGrasA2dSrcYmax] != (63u << 8))) {
+    fprintf (stderr,
+             "FAIL: RG16Uint A2D copy regs mismatch (rbBlt=0x%08x grasBlt=0x%08x spOut=0x%08x xmax=0x%x ymax=0x%x)\n",
+             BlitRegs[kRegRbA2dBltCntl], BlitRegs[kRegGrasA2dBltCntl], BlitRegs[kRegSpA2dOutputInfo],
+             BlitRegs[kRegGrasA2dSrcXmax], BlitRegs[kRegGrasA2dSrcYmax]);
     return 1;
   }
   printf ("PASS: RG16Uint A2D clear+copy PM4 regs validated (rbBlt=0x%08x spOut=0x%08x)\n", UintRegs[kRegRbA2dBltCntl],
           UintRegs[kRegSpA2dOutputInfo]);
+
+  // 5. Verify primitive restart on indexed draws, depth/stencil-only draw, and D24S8 A2D clear byte order.
+  AcAdreno::AcPm4Stream      DepthOnlyPm4;
+  AcAdreno::AcRenderPassDesc DepthOnlyRp;
+  DepthOnlyRp.Width            = 64u;
+  DepthOnlyRp.Height           = 64u;
+  DepthOnlyRp.DepthGpuIova     = 0x100500000ULL;
+  DepthOnlyRp.DepthBytesPerRow = 256u;
+  DepthOnlyRp.DepthFormat      = AcAdreno::AcPixelFormat::Depth24UnormStencil;
+  DepthOnlyRp.ClearDepth       = true;
+  DepthOnlyRp.ClearDepthVal    = 1.0f;
+  DepthOnlyRp.ClearStencil     = true;
+  DepthOnlyRp.ClearStencilVal  = 0x5Au;
+  DepthOnlyRp.ScratchTsIova    = PoolBuf.GpuIova + 320ULL;
+
+  AcAdreno::AcDrawDesc DepthOnlyDraw;
+  DepthOnlyDraw.VertexShader   = &VsCompiled;
+  DepthOnlyDraw.FragmentShader = nullptr;
+  DepthOnlyDraw.Indexed        = true;
+  DepthOnlyDraw.IndexTypeU32   = false;
+  DepthOnlyDraw.IndexGpuIova   = 0x100540000ULL;
+  DepthOnlyDraw.IndexCount     = 6u;
+  DepthOnlyDraw.VsBuffers      = {{0u, 0x100200000ULL, 4096u}};
+  DepthOnlyRp.Draws.push_back (DepthOnlyDraw);
+
+  if (!AcAdreno::EmitSysmemRenderPass (DepthOnlyPm4, Pool, DepthOnlyRp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(depth-only): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> DepthRegs;
+  if (!ValidatePm4Stream (DepthOnlyPm4.Data (), DepthOnlyPm4.Count (), &N4, &N7, &DepthRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegRbA2dClearColor2 = 0x8c2eu;
+  constexpr uint32_t kRegRbA2dClearColor3 = 0x8c2fu;
+  constexpr uint32_t kRegPcRestartIndex   = 0x9803u;
+  constexpr uint32_t kRegPcCntl           = 0x9b00u;
+  constexpr uint32_t kRegSpPsConfig       = 0xab04u;
+  if ((DepthRegs[kRegRbA2dClearColor0] != 0xFFu) || (DepthRegs[kRegRbA2dClearColor1] != 0xFFu) ||
+      (DepthRegs[kRegRbA2dClearColor2] != 0xFFu) || (DepthRegs[kRegRbA2dClearColor3] != 0x5Au) ||
+      (DepthRegs[kRegPcCntl] != 1u) || (DepthRegs[kRegPcRestartIndex] != 0xFFFFu) ||
+      (DepthRegs[kRegSpPsConfig] != 0u)) {
+    fprintf (stderr,
+             "FAIL: depth-only/D24S8/restart regs mismatch (clr=0x%x/0x%x/0x%x/0x%x pcCntl=0x%x restart=0x%x "
+             "spPsCfg=0x%x)\n",
+             DepthRegs[kRegRbA2dClearColor0], DepthRegs[kRegRbA2dClearColor1], DepthRegs[kRegRbA2dClearColor2],
+             DepthRegs[kRegRbA2dClearColor3], DepthRegs[kRegPcCntl], DepthRegs[kRegPcRestartIndex],
+             DepthRegs[kRegSpPsConfig]);
+    return 1;
+  }
+  printf ("PASS: Depth-only draw + D24S8 clear + primitive restart PM4 validated\n");
+
+  // 6. Verify BGR10A2Unorm (R2D_FLOAT16) and RG16Unorm (R2D_FLOAT32) A2D clear encoding.
+  AcAdreno::AcPm4Stream      Fmt10Pm4;
+  AcAdreno::AcRenderPassDesc Fmt10Rp;
+  Fmt10Rp.ColorGpuIova  = 0x100580000ULL;
+  Fmt10Rp.Width         = 64u;
+  Fmt10Rp.Height        = 64u;
+  Fmt10Rp.BytesPerRow   = 256u;
+  Fmt10Rp.ColorFormat   = AcAdreno::AcPixelFormat::BGR10A2Unorm;
+  Fmt10Rp.ClearColor    = true;
+  Fmt10Rp.ClearRgba[0]  = 1.0f;
+  Fmt10Rp.ClearRgba[1]  = 0.5f;
+  Fmt10Rp.ClearRgba[2]  = 0.0f;
+  Fmt10Rp.ClearRgba[3]  = 1.0f;
+  Fmt10Rp.ScratchTsIova = PoolBuf.GpuIova + 384ULL;
+  if (!AcAdreno::EmitSysmemRenderPass (Fmt10Pm4, Pool, Fmt10Rp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(BGR10A2Unorm): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> Fmt10Regs;
+  if (!ValidatePm4Stream (Fmt10Pm4.Data (), Fmt10Pm4.Count (), &N4, &N7, &Fmt10Regs)) {
+    return 1;
+  }
+  if ((Fmt10Regs[kRegRbA2dClearColor0] != 0x3C00u) || (Fmt10Regs[kRegRbA2dClearColor1] != 0x3800u)) {
+    fprintf (stderr, "FAIL: BGR10A2Unorm A2D clear mismatch (dw0=0x%x dw1=0x%x)\n", Fmt10Regs[kRegRbA2dClearColor0],
+             Fmt10Regs[kRegRbA2dClearColor1]);
+    return 1;
+  }
+  printf ("PASS: BGR10A2Unorm R2D_FLOAT16 A2D clear validated\n");
 
   // Verify SubmitIB mock path.
   AcAdreno::AcPoolSlice IbSlice;

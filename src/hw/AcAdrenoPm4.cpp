@@ -680,18 +680,17 @@ EncodeA2dClearColor (AcPixelFormat Fmt, const float Rgba[4], uint32_t Out[4])
     float Clamped = std::min (std::max (F, 0.0f), 1.0f);
     return static_cast<uint32_t> (std::lround (Clamped * 255.0f)) & 0xFFu;
   };
-  auto ToUnorm10 = [] (float F) -> uint32_t {
-    float Clamped = std::min (std::max (F, 0.0f), 1.0f);
-    return static_cast<uint32_t> (std::lround (Clamped * 1023.0f)) & 0x3FFu;
-  };
-  auto ToUnorm16 = [] (float F) -> uint32_t {
-    float Clamped = std::min (std::max (F, 0.0f), 1.0f);
-    return static_cast<uint32_t> (std::lround (Clamped * 65535.0f)) & 0xFFFFu;
+  auto ToSnorm8 = [] (float F) -> uint32_t {
+    float Clamped = std::min (std::max (F, -1.0f), 1.0f);
+    return static_cast<uint32_t> (static_cast<int32_t> (std::lround (Clamped * 127.0f))) & 0xFFu;
   };
   switch (Fmt) {
     case AcPixelFormat::RGBA16Float:
     case AcPixelFormat::RG16Float:
     case AcPixelFormat::R16Float:
+    case AcPixelFormat::RG11B10Float:
+    case AcPixelFormat::BGR10A2Unorm:
+    case AcPixelFormat::RGB10A2Unorm:
       for (uint32_t i = 0; i < 4u; ++i) {
         Out[i] = static_cast<uint32_t> (FloatToHalf (Rgba[i]));
       }
@@ -700,22 +699,21 @@ EncodeA2dClearColor (AcPixelFormat Fmt, const float Rgba[4], uint32_t Out[4])
     case AcPixelFormat::RG32Float:
     case AcPixelFormat::R32Float:
     case AcPixelFormat::Depth32Float:
+    case AcPixelFormat::R16Unorm:
+    case AcPixelFormat::RG16Unorm:
+    case AcPixelFormat::RGBA16Unorm:
+    case AcPixelFormat::R16Snorm:
+    case AcPixelFormat::RG16Snorm:
+    case AcPixelFormat::RGBA16Snorm:
       for (uint32_t i = 0; i < 4u; ++i) {
         Out[i] = FloatToU32 (Rgba[i]);
       }
       break;
-    case AcPixelFormat::BGR10A2Unorm:
-    case AcPixelFormat::RGB10A2Unorm:
-      Out[0] = ToUnorm10 (Rgba[0]);
-      Out[1] = ToUnorm10 (Rgba[1]);
-      Out[2] = ToUnorm10 (Rgba[2]);
-      Out[3] = static_cast<uint32_t> (std::lround (std::min (std::max (Rgba[3], 0.0f), 1.0f) * 3.0f)) & 0x3u;
-      break;
-    case AcPixelFormat::R16Unorm:
-    case AcPixelFormat::RG16Unorm:
-    case AcPixelFormat::RGBA16Unorm:
+    case AcPixelFormat::R8Snorm:
+    case AcPixelFormat::RG8Snorm:
+    case AcPixelFormat::RGBA8Snorm:
       for (uint32_t i = 0; i < 4u; ++i) {
-        Out[i] = ToUnorm16 (Rgba[i]);
+        Out[i] = ToSnorm8 (Rgba[i]);
       }
       break;
     case AcPixelFormat::R8Uint:
@@ -1672,11 +1670,11 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       } else {
         float    Clamped = std::min (std::max (Pass.ClearDepthVal, 0.0f), 1.0f);
         uint32_t Z24     = static_cast<uint32_t> (std::lround (Clamped * 16777215.0f)) & 0xFFFFFFu;
-        uint32_t Packed  = (Z24 << 8) | (Pass.ClearStencil ? static_cast<uint32_t> (Pass.ClearStencilVal) : 0u);
-        ClearDw[0]       = Packed & 0xFFu;
-        ClearDw[1]       = (Packed >> 8) & 0xFFu;
-        ClearDw[2]       = (Packed >> 16) & 0xFFu;
-        ClearDw[3]       = (Packed >> 24) & 0xFFu;
+        uint32_t Stencil = Pass.ClearStencil ? (static_cast<uint32_t> (Pass.ClearStencilVal) & 0xFFu) : 0u;
+        ClearDw[0]       = Z24 & 0xFFu;
+        ClearDw[1]       = (Z24 >> 8) & 0xFFu;
+        ClearDw[2]       = (Z24 >> 16) & 0xFFu;
+        ClearDw[3]       = Stencil;
         EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX,
                           OUTPUT_IFMT_2D_FLOAT, false, ClearDw);
       }
@@ -1829,9 +1827,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
   // 4. Emit each draw in the render pass.
   for (const auto &Draw : Pass.Draws) {
-    if ((Draw.VertexShader == nullptr) || (Draw.FragmentShader == nullptr) || Draw.VertexShader->IsaDwords.empty () ||
-        Draw.FragmentShader->IsaDwords.empty ()) {
-      SetErr (OutError, "Draw requires valid compiled VS and FS");
+    if ((Draw.VertexShader == nullptr) || Draw.VertexShader->IsaDwords.empty ()) {
+      SetErr (OutError, "Draw requires valid compiled VS");
       return false;
     }
 
@@ -1858,14 +1855,15 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       Cs.EmitWaitForIdle ();
     }
 
-    const AcCompiledShader &Vs = *Draw.VertexShader;
-    const AcCompiledShader &Fs = *Draw.FragmentShader;
+    const AcCompiledShader &Vs    = *Draw.VertexShader;
+    const bool              HasFs = (Draw.FragmentShader != nullptr) && !Draw.FragmentShader->IsaDwords.empty ();
 
-    // Upload VS & FS ISA (128-byte aligned).
+    // Upload VS (and optional FS) ISA (128-byte aligned).
     AcPoolSlice VsSlice;
     AcPoolSlice FsSlice;
     if (!Pool.Upload (Vs.IsaDwords.data (), Vs.IsaDwords.size () * sizeof (uint32_t), 128u, &VsSlice) ||
-        !Pool.Upload (Fs.IsaDwords.data (), Fs.IsaDwords.size () * sizeof (uint32_t), 128u, &FsSlice)) {
+        (HasFs && !Pool.Upload (Draw.FragmentShader->IsaDwords.data (),
+                                Draw.FragmentShader->IsaDwords.size () * sizeof (uint32_t), 128u, &FsSlice))) {
       SetErr (OutError, "Pool OOM uploading VS/FS ISA");
       return false;
     }
@@ -1967,11 +1965,13 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     const auto &Ds          = Draw.DepthStencil;
     bool        FsWritesZ   = false;
     uint8_t     DepthOutReg = kInvalidReg;
-    for (const auto &Out : Fs.Outputs) {
-      if (Out.Slot == FRAG_RESULT_DEPTH) {
-        FsWritesZ   = true;
-        DepthOutReg = Out.RegId;
-        break;
+    if (HasFs) {
+      for (const auto &Out : Draw.FragmentShader->Outputs) {
+        if (Out.Slot == FRAG_RESULT_DEPTH) {
+          FsWritesZ   = true;
+          DepthOutReg = Out.RegId;
+          break;
+        }
       }
     }
     bool     DoDepthTest  = HasDepth && (Ds.DepthTestEnable || Ds.DepthWriteEnable);
@@ -1983,7 +1983,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                      (Ds.DepthWriteEnable ? A6XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE : 0u);
       GrasDepthCtl = A6XX_GRAS_SU_DEPTH_CNTL_Z_TEST_ENABLE;
     }
-    enum a6xx_ztest_mode ZMode = (!DoDepthTest || Fs.HasKill || FsWritesZ) ? A6XX_LATE_Z : A6XX_EARLY_Z;
+    bool                 FsHasKill = HasFs && Draw.FragmentShader->HasKill;
+    enum a6xx_ztest_mode ZMode     = (!DoDepthTest || FsHasKill || FsWritesZ) ? A6XX_LATE_Z : A6XX_EARLY_Z;
     Cs.EmitReg (REG_A6XX_RB_DEPTH_PLANE_CNTL, A6XX_RB_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
     Cs.EmitReg (REG_A6XX_GRAS_SU_DEPTH_PLANE_CNTL, A6XX_GRAS_SU_DEPTH_PLANE_CNTL_Z_MODE (ZMode));
     Cs.EmitReg (REG_A6XX_RB_DEPTH_CNTL, RbDepthCntl);
@@ -2049,18 +2050,22 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     };
     std::unordered_map<uint32_t, FsVaryingInfo> FsSlotInfo;
     uint32_t                                    VarMask[4] = {};
-    for (const auto &In : Fs.Inputs) {
-      if (!In.SysVal && In.Bary) {
-        FsSlotInfo[In.Slot] = {In.InLoc, In.CompMask};
-        uint32_t Comps      = LastBit (In.CompMask);
-        for (uint32_t c = 0; c < Comps; ++c) {
-          uint32_t Loc = static_cast<uint32_t> (In.InLoc) + c;
-          if (Loc < 128u) {
-            VarMask[Loc / 32u] |= (1u << (Loc % 32u));
+    uint32_t                                    FsTotalIn  = 0u;
+    if (HasFs) {
+      FsTotalIn = Draw.FragmentShader->TotalIn;
+      for (const auto &In : Draw.FragmentShader->Inputs) {
+        if (!In.SysVal && In.Bary) {
+          FsSlotInfo[In.Slot] = {In.InLoc, In.CompMask};
+          uint32_t Comps      = LastBit (In.CompMask);
+          for (uint32_t c = 0; c < Comps; ++c) {
+            uint32_t Loc = static_cast<uint32_t> (In.InLoc) + c;
+            if (Loc < 128u) {
+              VarMask[Loc / 32u] |= (1u << (Loc % 32u));
+            }
           }
+          uint32_t End = static_cast<uint32_t> (In.InLoc) + Comps;
+          NextVpcLoc   = std::max (NextVpcLoc, End);
         }
-        uint32_t End = static_cast<uint32_t> (In.InLoc) + Comps;
-        NextVpcLoc   = std::max (NextVpcLoc, End);
       }
     }
 
@@ -2079,7 +2084,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     std::sort (Links.begin (), Links.end (),
                [] (const VsOutLink &A, const VsOutLink &B) { return A.OutLoc < B.OutLoc; });
     if (PosRegId != kInvalidReg) {
-      PosVpcLoc = static_cast<uint8_t> (std::max<uint32_t> (NextVpcLoc, Fs.TotalIn));
+      PosVpcLoc = static_cast<uint8_t> (std::max<uint32_t> (NextVpcLoc, FsTotalIn));
       Links.push_back ({PosRegId, 0xFu, PosVpcLoc});
       NextVpcLoc = static_cast<uint32_t> (PosVpcLoc) + 4u;
     }
@@ -2246,142 +2251,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
 
     // ---- Fragment Shader Program State ----
-    uint32_t FsConstLen = ComputeA6xxConstLen (Fs);
-    uint32_t FsNumTex   = CountStageTextures (Fs, Draw.FsTextures);
-    uint32_t FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers, FsNumTex);
-    Cs.EmitReg (REG_A6XX_SP_PS_CONST_CONFIG,
-                A6XX_SP_PS_CONST_CONFIG_CONSTLEN (FsConstLen) | A6XX_SP_PS_CONST_CONFIG_ENABLED);
-    Cs.EmitReg (REG_A6XX_SP_PS_CONFIG,
-                A6XX_SP_PS_CONFIG_ENABLED | A6XX_SP_PS_CONFIG_NTEX (FsNumTex) | A6XX_SP_PS_CONFIG_NSAMP (FsNumSamp));
-
-    enum a6xx_threadsize FsThrSz = Fs.DoubleThreadsize ? THREAD128 : THREAD64;
-    uint32_t             FsBranchStack =
-      (Fs.BranchStack > 0u) ? std::min<uint32_t> ((std::max<uint32_t> (Fs.BranchStack + 2u, 4u) + 1u) & ~1u, 64u) : 0u;
-    Cs.EmitReg (REG_A6XX_SP_PS_CNTL_0,
-                A6XX_SP_PS_CNTL_0_HALFREGFOOTPRINT (Fs.HalfRegCount) |
-                  A6XX_SP_PS_CNTL_0_FULLREGFOOTPRINT (Fs.FullRegCount) | A6XX_SP_PS_CNTL_0_BRANCHSTACK (FsBranchStack) |
-                  A6XX_SP_PS_CNTL_0_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_CNTL_0_VARYING : 0u) |
-                  (Fs.NeedFullQuad ? A6XX_SP_PS_CNTL_0_LODPIXMASK : 0u) | A6XX_SP_PS_CNTL_0_INOUTREGOVERLAP |
-                  (Fs.NeedPixLod ? A6XX_SP_PS_CNTL_0_PIXLODENABLE : 0u) |
-                  (Fs.EarlyPreamble ? A6XX_SP_PS_CNTL_0_EARLYPREAMBLE : 0u) |
-                  (Fs.MergedRegs ? A6XX_SP_PS_CNTL_0_MERGEDREGS : 0u));
-    Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Fs.InstrLenUnits);
-    Cs.EmitReg (REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
-    Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsSlice.GpuIova);
-    EmitStagePvtMem (Cs, Pool, Fs, REG_A6XX_SP_PS_PVT_MEM_PARAM, REG_A6XX_SP_PS_PVT_MEM_BASE,
-                     REG_A6XX_SP_PS_PVT_MEM_SIZE, REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET);
-    Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL,
-                A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_WAVE_CNTL_VARYINGS : 0u));
-
-    // FS color0..3 & depth output register routing.
-    Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_CNTL, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID (DepthOutReg) |
-                                              A6XX_SP_PS_OUTPUT_CNTL_SAMPMASK_REGID (kInvalidReg) |
-                                              A6XX_SP_PS_OUTPUT_CNTL_STENCILREF_REGID (kInvalidReg));
-    for (uint32_t rt = 0; rt < std::max<uint32_t> (NumRts, 1u); ++rt) {
-      uint8_t RtReg  = 0u;
-      bool    RtHalf = false;
-      for (const auto &Out : Fs.Outputs) {
-        if (Out.Slot == static_cast<uint32_t> (FRAG_RESULT_DATA0 + rt)) {
-          RtReg  = Out.RegId;
-          RtHalf = Out.Half;
-          break;
-        }
-      }
-      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_REG (rt),
-                  A6XX_SP_PS_OUTPUT_REG_REGID (RtReg) | (RtHalf ? A6XX_SP_PS_OUTPUT_REG_HALF_PRECISION : 0u));
-    }
-
-    // FS input barycentric & sysval registers (SP_REG_PROG_ID_0..2, RB_INTERP_CNTL, GRAS_CL_INTERP_CNTL, VPC_PS_CNTL).
-    uint8_t IjPerspPixel    = Fs.IjRegId[0];
-    uint8_t IjPerspCentroid = Fs.IjRegId[1];
-    uint8_t IjPerspSample   = Fs.IjRegId[2];
-    uint8_t IjLinearPix     = Fs.IjRegId[3];
-    uint8_t IjLinearCent    = Fs.IjRegId[4];
-    uint8_t IjLinearSample  = Fs.IjRegId[5];
-
-    bool UsesIjPersp         = (IjPerspPixel != kInvalidReg);
-    bool UsesIjPerspCentroid = (IjPerspCentroid != kInvalidReg);
-    bool UsesIjPerspSample   = (IjPerspSample != kInvalidReg);
-    bool UsesIjLinear        = (IjLinearPix != kInvalidReg);
-    bool UsesIjLinearCent    = (IjLinearCent != kInvalidReg);
-    bool UsesIjLinearSample  = (IjLinearSample != kInvalidReg);
-
-    bool    HasFragCoord = Fs.UsesFragCoord && (Fs.FragCoordRegId != kInvalidReg);
-    uint8_t CoordMask    = HasFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
-    uint8_t XyCoordReg   = HasFragCoord ? Fs.FragCoordRegId : kInvalidReg;
-    uint8_t ZwCoordReg   = HasFragCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
-    bool    UsesFace     = (Fs.FaceRegId != kInvalidReg);
-    bool    UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
-    bool    UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
-    bool    NeedSize     = UsesFace || (CoordMask != 0u);
-
-    Cs.EmitReg (REG_A6XX_SP_LB_PARAM_LIMIT, A6XX_SP_LB_PARAM_LIMIT_PRIMALLOCTHRESHOLD (7u));
-
-    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_0, A6XX_SP_REG_PROG_ID_0_FACEREGID (Fs.FaceRegId) |
-                                             A6XX_SP_REG_PROG_ID_0_SAMPLEID (Fs.SampleIdRegId) |
-                                             A6XX_SP_REG_PROG_ID_0_SAMPLEMASK (Fs.SampleMaskRegId) |
-                                             A6XX_SP_REG_PROG_ID_0_CENTERRHW (kInvalidReg));
-    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_1, A6XX_SP_REG_PROG_ID_1_IJ_PERSP_PIXEL (IjPerspPixel) |
-                                             A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_PIXEL (IjLinearPix) |
-                                             A6XX_SP_REG_PROG_ID_1_IJ_PERSP_CENTROID (IjPerspCentroid) |
-                                             A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_CENTROID (IjLinearCent));
-    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_2, A6XX_SP_REG_PROG_ID_2_IJ_PERSP_SAMPLE (IjPerspSample) |
-                                             A6XX_SP_REG_PROG_ID_2_IJ_LINEAR_SAMPLE (IjLinearSample) |
-                                             A6XX_SP_REG_PROG_ID_2_XYCOORDREGID (XyCoordReg) |
-                                             A6XX_SP_REG_PROG_ID_2_ZWCOORDREGID (ZwCoordReg));
-
-    uint32_t InterpCntl = (UsesIjPersp ? A6XX_RB_INTERP_CNTL_IJ_PERSP_PIXEL : 0u) |
-                          (UsesIjPerspCentroid ? A6XX_RB_INTERP_CNTL_IJ_PERSP_CENTROID : 0u) |
-                          (UsesIjPerspSample ? A6XX_RB_INTERP_CNTL_IJ_PERSP_SAMPLE : 0u) |
-                          ((UsesIjLinear || NeedSize) ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL : 0u) |
-                          (UsesIjLinearCent ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_CENTROID : 0u) |
-                          (UsesIjLinearSample ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_SAMPLE : 0u) |
-                          (HasFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (CoordMask) : 0u);
-    Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL, InterpCntl | ((Fs.TotalIn != 0u) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
-    Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, InterpCntl);
-    Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
-                (HasFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u) |
-                  (UsesFace ? A6XX_RB_PS_INPUT_CNTL_FACENESS : 0u) |
-                  (UsesSampleId ? A6XX_RB_PS_INPUT_CNTL_SAMPLEID : 0u) |
-                  (UsesSampMask ? A6XX_RB_PS_INPUT_CNTL_SAMPLEMASK : 0u));
-    Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, (FsWritesZ ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
-    Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
-                                        ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) |
-                                        A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
-    Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
-                A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
-                  (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
-
-    // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
-    uint32_t InterpModes[8] = {};
-    for (const auto &In : Fs.Inputs) {
-      if (!In.SysVal && In.Bary && In.Flat) {
-        uint32_t Loc = static_cast<uint32_t> (In.InLoc);
-        for (uint32_t c = 0; c < 4u; ++c) {
-          if ((In.CompMask & (1u << c)) != 0u) {
-            if (Loc < 128u) {
-              InterpModes[Loc / 16u] |= (2u << ((Loc % 16u) * 2u));
-            }
-            ++Loc;
-          }
-        }
-      }
-    }
-    Cs.Pkt4 (REG_A6XX_VPC_VARYING_INTERP_MODE (0u), 8u);
-    for (uint32_t i = 0; i < 8u; ++i) {
-      Cs.Emit (InterpModes[i]);
-    }
-    Cs.Pkt4 (REG_A6XX_VPC_VARYING_REPLACE_MODE (0u), 8u);
-    for (uint32_t i = 0; i < 8u; ++i) {
-      Cs.Emit (0u);
-    }
-
-    // ---- Preload VS/FS shaders, UBO0 constants, immediates, and FS textures/samplers ----
     EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_GEOM, ST6_SHADER, SB6_VS_SHADER, 0u,
                             std::min (Vs.InstrLenUnits, kA6xxInstrCacheUnits), VsSlice.GpuIova);
-    EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER, 0u,
-                            std::min (Fs.InstrLenUnits, kA6xxInstrCacheUnits), FsSlice.GpuIova);
-
     if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, OutError)) {
       return false;
     }
@@ -2390,13 +2261,186 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                          OutError)) {
       return false;
     }
-    if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, OutError)) {
-      return false;
-    }
-    if (!UploadStageTexturesAndSamplers (Cs, Pool, Fs, Draw.FsTextures, Draw.FsSamplers, CP_LOAD_STATE6_FRAG,
-                                         SB6_FS_TEX, REG_A6XX_SP_PS_TEXMEMOBJ_BASE, REG_A6XX_SP_PS_SAMPLER_BASE,
-                                         OutError)) {
-      return false;
+
+    if (HasFs) {
+      const AcCompiledShader &Fs         = *Draw.FragmentShader;
+      uint32_t                FsConstLen = ComputeA6xxConstLen (Fs);
+      uint32_t                FsNumTex   = CountStageTextures (Fs, Draw.FsTextures);
+      uint32_t                FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers, FsNumTex);
+      Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (NumRts));
+      Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (NumRts));
+      Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, OutMask);
+      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, OutMask);
+      Cs.EmitReg (REG_A6XX_SP_PS_CONST_CONFIG,
+                  A6XX_SP_PS_CONST_CONFIG_CONSTLEN (FsConstLen) | A6XX_SP_PS_CONST_CONFIG_ENABLED);
+      Cs.EmitReg (REG_A6XX_SP_PS_CONFIG,
+                  A6XX_SP_PS_CONFIG_ENABLED | A6XX_SP_PS_CONFIG_NTEX (FsNumTex) | A6XX_SP_PS_CONFIG_NSAMP (FsNumSamp));
+
+      enum a6xx_threadsize FsThrSz = Fs.DoubleThreadsize ? THREAD128 : THREAD64;
+      uint32_t FsBranchStack = (Fs.BranchStack > 0u)
+                                 ? std::min<uint32_t> ((std::max<uint32_t> (Fs.BranchStack + 2u, 4u) + 1u) & ~1u, 64u)
+                                 : 0u;
+      Cs.EmitReg (REG_A6XX_SP_PS_CNTL_0,
+                  A6XX_SP_PS_CNTL_0_HALFREGFOOTPRINT (Fs.HalfRegCount) |
+                    A6XX_SP_PS_CNTL_0_FULLREGFOOTPRINT (Fs.FullRegCount) |
+                    A6XX_SP_PS_CNTL_0_BRANCHSTACK (FsBranchStack) | A6XX_SP_PS_CNTL_0_THREADSIZE (FsThrSz) |
+                    ((Fs.TotalIn != 0u) ? A6XX_SP_PS_CNTL_0_VARYING : 0u) |
+                    (Fs.NeedFullQuad ? A6XX_SP_PS_CNTL_0_LODPIXMASK : 0u) | A6XX_SP_PS_CNTL_0_INOUTREGOVERLAP |
+                    (Fs.NeedPixLod ? A6XX_SP_PS_CNTL_0_PIXLODENABLE : 0u) |
+                    (Fs.EarlyPreamble ? A6XX_SP_PS_CNTL_0_EARLYPREAMBLE : 0u) |
+                    (Fs.MergedRegs ? A6XX_SP_PS_CNTL_0_MERGEDREGS : 0u));
+      Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Fs.InstrLenUnits);
+      Cs.EmitReg (REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
+      Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsSlice.GpuIova);
+      EmitStagePvtMem (Cs, Pool, Fs, REG_A6XX_SP_PS_PVT_MEM_PARAM, REG_A6XX_SP_PS_PVT_MEM_BASE,
+                       REG_A6XX_SP_PS_PVT_MEM_SIZE, REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET);
+      Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL, A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) |
+                                              ((Fs.TotalIn != 0u) ? A6XX_SP_PS_WAVE_CNTL_VARYINGS : 0u));
+
+      // FS color0..3 & depth output register routing.
+      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_CNTL, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID (DepthOutReg) |
+                                                A6XX_SP_PS_OUTPUT_CNTL_SAMPMASK_REGID (kInvalidReg) |
+                                                A6XX_SP_PS_OUTPUT_CNTL_STENCILREF_REGID (kInvalidReg));
+      for (uint32_t rt = 0; rt < std::max<uint32_t> (NumRts, 1u); ++rt) {
+        uint8_t RtReg  = 0u;
+        bool    RtHalf = false;
+        for (const auto &Out : Fs.Outputs) {
+          if (Out.Slot == static_cast<uint32_t> (FRAG_RESULT_DATA0 + rt)) {
+            RtReg  = Out.RegId;
+            RtHalf = Out.Half;
+            break;
+          }
+        }
+        Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_REG (rt),
+                    A6XX_SP_PS_OUTPUT_REG_REGID (RtReg) | (RtHalf ? A6XX_SP_PS_OUTPUT_REG_HALF_PRECISION : 0u));
+      }
+
+      // FS input barycentric & sysval registers (SP_REG_PROG_ID_0..2, RB_INTERP_CNTL, GRAS_CL_INTERP_CNTL, VPC_PS_CNTL).
+      uint8_t IjPerspPixel    = Fs.IjRegId[0];
+      uint8_t IjPerspCentroid = Fs.IjRegId[1];
+      uint8_t IjPerspSample   = Fs.IjRegId[2];
+      uint8_t IjLinearPix     = Fs.IjRegId[3];
+      uint8_t IjLinearCent    = Fs.IjRegId[4];
+      uint8_t IjLinearSample  = Fs.IjRegId[5];
+
+      bool UsesIjPersp         = (IjPerspPixel != kInvalidReg);
+      bool UsesIjPerspCentroid = (IjPerspCentroid != kInvalidReg);
+      bool UsesIjPerspSample   = (IjPerspSample != kInvalidReg);
+      bool UsesIjLinear        = (IjLinearPix != kInvalidReg);
+      bool UsesIjLinearCent    = (IjLinearCent != kInvalidReg);
+      bool UsesIjLinearSample  = (IjLinearSample != kInvalidReg);
+
+      bool    HasFragCoord = Fs.UsesFragCoord && (Fs.FragCoordRegId != kInvalidReg);
+      uint8_t CoordMask    = HasFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
+      uint8_t XyCoordReg   = HasFragCoord ? Fs.FragCoordRegId : kInvalidReg;
+      uint8_t ZwCoordReg   = HasFragCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
+      bool    UsesFace     = (Fs.FaceRegId != kInvalidReg);
+      bool    UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
+      bool    UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
+      bool    NeedSize     = UsesFace || (CoordMask != 0u);
+
+      Cs.EmitReg (REG_A6XX_SP_LB_PARAM_LIMIT, A6XX_SP_LB_PARAM_LIMIT_PRIMALLOCTHRESHOLD (7u));
+
+      Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_0, A6XX_SP_REG_PROG_ID_0_FACEREGID (Fs.FaceRegId) |
+                                               A6XX_SP_REG_PROG_ID_0_SAMPLEID (Fs.SampleIdRegId) |
+                                               A6XX_SP_REG_PROG_ID_0_SAMPLEMASK (Fs.SampleMaskRegId) |
+                                               A6XX_SP_REG_PROG_ID_0_CENTERRHW (kInvalidReg));
+      Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_1, A6XX_SP_REG_PROG_ID_1_IJ_PERSP_PIXEL (IjPerspPixel) |
+                                               A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_PIXEL (IjLinearPix) |
+                                               A6XX_SP_REG_PROG_ID_1_IJ_PERSP_CENTROID (IjPerspCentroid) |
+                                               A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_CENTROID (IjLinearCent));
+      Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_2, A6XX_SP_REG_PROG_ID_2_IJ_PERSP_SAMPLE (IjPerspSample) |
+                                               A6XX_SP_REG_PROG_ID_2_IJ_LINEAR_SAMPLE (IjLinearSample) |
+                                               A6XX_SP_REG_PROG_ID_2_XYCOORDREGID (XyCoordReg) |
+                                               A6XX_SP_REG_PROG_ID_2_ZWCOORDREGID (ZwCoordReg));
+
+      uint32_t InterpCntl = (UsesIjPersp ? A6XX_RB_INTERP_CNTL_IJ_PERSP_PIXEL : 0u) |
+                            (UsesIjPerspCentroid ? A6XX_RB_INTERP_CNTL_IJ_PERSP_CENTROID : 0u) |
+                            (UsesIjPerspSample ? A6XX_RB_INTERP_CNTL_IJ_PERSP_SAMPLE : 0u) |
+                            ((UsesIjLinear || NeedSize) ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL : 0u) |
+                            (UsesIjLinearCent ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_CENTROID : 0u) |
+                            (UsesIjLinearSample ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_SAMPLE : 0u) |
+                            (HasFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (CoordMask) : 0u);
+      Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL, InterpCntl | ((Fs.TotalIn != 0u) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
+      Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, InterpCntl);
+      Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
+                  (HasFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u) |
+                    (UsesFace ? A6XX_RB_PS_INPUT_CNTL_FACENESS : 0u) |
+                    (UsesSampleId ? A6XX_RB_PS_INPUT_CNTL_SAMPLEID : 0u) |
+                    (UsesSampMask ? A6XX_RB_PS_INPUT_CNTL_SAMPLEMASK : 0u));
+      Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, (FsWritesZ ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
+      Cs.EmitReg (REG_A6XX_VPC_PS_CNTL,
+                  A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
+                    ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) | A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
+      Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+                  A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
+                    (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
+
+      // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
+      uint32_t InterpModes[8] = {};
+      for (const auto &In : Fs.Inputs) {
+        if (!In.SysVal && In.Bary && In.Flat) {
+          uint32_t Loc = static_cast<uint32_t> (In.InLoc);
+          for (uint32_t c = 0; c < 4u; ++c) {
+            if ((In.CompMask & (1u << c)) != 0u) {
+              if (Loc < 128u) {
+                InterpModes[Loc / 16u] |= (2u << ((Loc % 16u) * 2u));
+              }
+              ++Loc;
+            }
+          }
+        }
+      }
+      Cs.Pkt4 (REG_A6XX_VPC_VARYING_INTERP_MODE (0u), 8u);
+      for (uint32_t i = 0; i < 8u; ++i) {
+        Cs.Emit (InterpModes[i]);
+      }
+      Cs.Pkt4 (REG_A6XX_VPC_VARYING_REPLACE_MODE (0u), 8u);
+      for (uint32_t i = 0; i < 8u; ++i) {
+        Cs.Emit (0u);
+      }
+
+      // Preload FS shader, UBO0 constants, immediates, and FS textures/samplers.
+      EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER, 0u,
+                              std::min (Fs.InstrLenUnits, kA6xxInstrCacheUnits), FsSlice.GpuIova);
+      if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, OutError)) {
+        return false;
+      }
+      if (!UploadStageTexturesAndSamplers (Cs, Pool, Fs, Draw.FsTextures, Draw.FsSamplers, CP_LOAD_STATE6_FRAG,
+                                           SB6_FS_TEX, REG_A6XX_SP_PS_TEXMEMOBJ_BASE, REG_A6XX_SP_PS_SAMPLER_BASE,
+                                           OutError)) {
+        return false;
+      }
+    } else {
+      // Depth/stencil-only draw without a fragment shader.
+      Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_MASK, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_CONST_CONFIG, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_CONFIG, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_CNTL_0, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_SP_PS_OUTPUT_CNTL, A6XX_SP_PS_OUTPUT_CNTL_DEPTH_REGID (kInvalidReg) |
+                                                A6XX_SP_PS_OUTPUT_CNTL_SAMPMASK_REGID (kInvalidReg) |
+                                                A6XX_SP_PS_OUTPUT_CNTL_STENCILREF_REGID (kInvalidReg));
+      Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, 0u);
+      Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (0u) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
+                                          A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
+      Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+                  A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) | A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE);
+      Cs.Pkt4 (REG_A6XX_VPC_VARYING_INTERP_MODE (0u), 8u);
+      for (uint32_t i = 0; i < 8u; ++i) {
+        Cs.Emit (0u);
+      }
+      Cs.Pkt4 (REG_A6XX_VPC_VARYING_REPLACE_MODE (0u), 8u);
+      for (uint32_t i = 0; i < 8u; ++i) {
+        Cs.Emit (0u);
+      }
     }
 
     // ---- Emit CP_DRAW_INDX_OFFSET (non-indexed or DMA indexed) ----
@@ -2404,6 +2448,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_VFD_INSTANCE_START_OFFSET, Draw.BaseInstance);
     enum pc_di_primtype Prim = ToA6xxPrimType (Draw.PrimitiveType);
     if (Draw.Indexed && (Draw.IndexGpuIova != 0ULL) && (Draw.IndexCount > 0u)) {
+      // Metal always enables primitive restart (0xFFFF for UInt16, 0xFFFFFFFF for UInt32) on indexed draws.
+      Cs.EmitReg (REG_A6XX_PC_CNTL, A6XX_PC_CNTL_PRIMITIVE_RESTART);
+      Cs.EmitReg (REG_A6XX_PC_RESTART_INDEX, Draw.IndexTypeU32 ? 0xFFFFFFFFu : 0xFFFFu);
       enum a4xx_index_size IdxSz = Draw.IndexTypeU32 ? INDEX4_SIZE_32_BIT : INDEX4_SIZE_16_BIT;
       Cs.Pkt7 (CP_DRAW_INDX_OFFSET, 7u);
       Cs.Emit (CP_DRAW_INDX_OFFSET_0_PRIM_TYPE (Prim) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT (DI_SRC_SEL_DMA) |
@@ -2414,6 +2461,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       Cs.Emit64 (Draw.IndexGpuIova);
       Cs.Emit (Draw.IndexCount); // max indices
     } else {
+      Cs.EmitReg (REG_A6XX_PC_CNTL, 0u);
       Cs.Pkt7 (CP_DRAW_INDX_OFFSET, 3u);
       Cs.Emit (CP_DRAW_INDX_OFFSET_0_PRIM_TYPE (Prim) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT (DI_SRC_SEL_AUTO_INDEX) |
                CP_DRAW_INDX_OFFSET_0_VIS_CULL (IGNORE_VISIBILITY));
@@ -2518,9 +2566,9 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
 
   Cs.Pkt4 (REG_A6XX_GRAS_A2D_SRC_XMIN, 4u);
   Cs.Emit (A6XX_GRAS_A2D_SRC_XMIN (static_cast<int32_t> (Desc.SrcX)));
-  Cs.Emit (A6XX_GRAS_A2D_SRC_XMAX (static_cast<int32_t> (Desc.SrcX + Desc.CopyWidth)));
+  Cs.Emit (A6XX_GRAS_A2D_SRC_XMAX (static_cast<int32_t> (Desc.SrcX + Desc.CopyWidth - 1u)));
   Cs.Emit (A6XX_GRAS_A2D_SRC_YMIN (static_cast<int32_t> (Desc.SrcY)));
-  Cs.Emit (A6XX_GRAS_A2D_SRC_YMAX (static_cast<int32_t> (Desc.SrcY + Desc.CopyHeight)));
+  Cs.Emit (A6XX_GRAS_A2D_SRC_YMAX (static_cast<int32_t> (Desc.SrcY + Desc.CopyHeight - 1u)));
 
   Cs.Pkt7 (CP_BLIT, 1u);
   Cs.Emit (CP_BLIT_0_OP (BLIT_OP_SCALE));
