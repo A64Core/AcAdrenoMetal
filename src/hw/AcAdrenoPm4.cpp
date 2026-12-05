@@ -712,6 +712,60 @@ CountStageSamplers (const AcCompiledShader &Shader, const std::vector<AcAirSampl
   return Max;
 }
 
+// Rounds shader constant-file length up to the 4-vec4 hardware granule required by SP_*_CONST_CONFIG.
+uint32_t
+ComputeA6xxConstLen (const AcCompiledShader &Shader)
+{
+  uint32_t Len = Shader.ConstLenVec4;
+  for (const auto &R : Shader.UboRanges) {
+    if ((R.Block == 0u) && (R.EndBytes > R.StartBytes)) {
+      uint32_t Vec4s = ((R.EndBytes - R.StartBytes) + 15u) / 16u;
+      Len            = std::max (Len, R.OffsetVec4 + Vec4s);
+    }
+  }
+  if (!Shader.ImmediateDwords.empty ()) {
+    uint32_t ImmVec4 = static_cast<uint32_t> ((Shader.ImmediateDwords.size () + 3u) / 4u);
+    Len              = std::max (Len, Shader.ImmediatesOffsetVec4 + ImmVec4);
+  }
+  Len = (Len + 3u) & ~3u;
+  return std::max<uint32_t> (Len, 4u);
+}
+
+// Emits SP_*_PVT_MEM_* registers; allocates scratch backing from Pool when a shader spills to private memory.
+void
+EmitStagePvtMem (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader, uint32_t RegParam,
+                 uint32_t RegBase, uint32_t RegSize, uint32_t RegStackOff)
+{
+  if (Shader.PvtMemSize == 0u) {
+    Cs.EmitReg (RegParam, 0u);
+    Cs.EmitReg64 (RegBase, 0ULL);
+    Cs.EmitReg (RegSize, 0u);
+    Cs.EmitReg (RegStackOff, 0u);
+    return;
+  }
+
+  // Per-fiber size is aligned to 512 bytes; per-SP size assumes 16 waves x 128 fibers on A6xx (aligned to 4 KiB).
+  uint32_t    PerFiber = (Shader.PvtMemSize + 511u) & ~511u;
+  uint32_t    PerSp    = (PerFiber * 2048u + 4095u) & ~4095u;
+  uint32_t    TotalSz  = PerSp * 8u;
+  AcPoolSlice Slice;
+  if (!Pool.Alloc (TotalSz, 4096u, &Slice)) {
+    Cs.EmitReg (RegParam, 0u);
+    Cs.EmitReg64 (RegBase, 0ULL);
+    Cs.EmitReg (RegSize, 0u);
+    Cs.EmitReg (RegStackOff, 0u);
+    return;
+  }
+
+  uint32_t ParamVal = A6XX_SP_PS_PVT_MEM_PARAM_MEMSIZEPERITEM (PerFiber);
+  uint32_t SizeVal  = A6XX_SP_PS_PVT_MEM_SIZE_TOTALPVTMEMSIZE (PerSp) |
+                      (Shader.PvtMemPerWave ? A6XX_SP_PS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u);
+  Cs.EmitReg (RegParam, ParamVal);
+  Cs.EmitReg64 (RegBase, Slice.GpuIova);
+  Cs.EmitReg (RegSize, SizeVal);
+  Cs.EmitReg (RegStackOff, 0u);
+}
+
 // Emits baseline A6xx gen4 non-context and mode registers matching Mesa fd6_emit_restore.
 void
 EmitA6xxStaticBaseline (AcPm4Stream &Cs)
@@ -943,7 +997,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   Cs.EmitSetMarker (RM6_COMPUTE);
 
   // 3. SP_CS_CONST_CONFIG + SP_CS_CONFIG.
-  uint32_t ConstLen = std::max<uint32_t> (Shader.ConstLenVec4, 4u);
+  uint32_t ConstLen = ComputeA6xxConstLen (Shader);
   Cs.EmitReg (REG_A6XX_SP_CS_CONST_CONFIG,
               A6XX_SP_CS_CONST_CONFIG_CONSTLEN (ConstLen) | A6XX_SP_CS_CONST_CONFIG_ENABLED);
 
@@ -975,10 +1029,8 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   Cs.EmitReg (REG_A6XX_SP_CS_INSTR_SIZE, Shader.InstrLenUnits);
   Cs.EmitReg (REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET, 0u);
   Cs.EmitReg64 (REG_A6XX_SP_CS_BASE, IsaSlice.GpuIova);
-  Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_PARAM, 0u);
-  Cs.EmitReg64 (REG_A6XX_SP_CS_PVT_MEM_BASE, 0ULL);
-  Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_SIZE, 0u);
-  Cs.EmitReg (REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET, 0u);
+  EmitStagePvtMem (Cs, Pool, Shader, REG_A6XX_SP_CS_PVT_MEM_PARAM, REG_A6XX_SP_CS_PVT_MEM_BASE,
+                   REG_A6XX_SP_CS_PVT_MEM_SIZE, REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET);
 
   // 5. Workgroup ID / Local ID register routing (including LPAC WIE registers on a6xx_gen4).
   uint32_t WgReg    = Shader.CsWorkgroupIdRegId;
@@ -1572,7 +1624,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                                   A6XX_RB_STENCIL_WRITE_MASK_BFWRMASK (Ds.Back.WriteMask));
 
     // ---- Vertex Shader Program State ----
-    uint32_t VsConstLen = std::max<uint32_t> (Vs.ConstLenVec4, 4u);
+    uint32_t VsConstLen = ComputeA6xxConstLen (Vs);
     uint32_t VsNumTex   = CountStageTextures (Draw.VsTextures);
     uint32_t VsNumSamp  = CountStageSamplers (Vs, Draw.VsSamplers);
     Cs.EmitReg (REG_A6XX_SP_VS_CONST_CONFIG,
@@ -1587,10 +1639,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_SP_VS_INSTR_SIZE, Vs.InstrLenUnits);
     Cs.EmitReg (REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
     Cs.EmitReg64 (REG_A6XX_SP_VS_BASE, VsSlice.GpuIova);
-    Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_PARAM, 0u);
-    Cs.EmitReg64 (REG_A6XX_SP_VS_PVT_MEM_BASE, 0ULL);
-    Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_SIZE, 0u);
-    Cs.EmitReg (REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET, 0u);
+    EmitStagePvtMem (Cs, Pool, Vs, REG_A6XX_SP_VS_PVT_MEM_PARAM, REG_A6XX_SP_VS_PVT_MEM_BASE,
+                     REG_A6XX_SP_VS_PVT_MEM_SIZE, REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET);
 
     // Link VS outputs -> VPC -> FS inputs.
     struct VsOutLink {
@@ -1799,7 +1849,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
 
     // ---- Fragment Shader Program State ----
-    uint32_t FsConstLen = std::max<uint32_t> (Fs.ConstLenVec4, 4u);
+    uint32_t FsConstLen = ComputeA6xxConstLen (Fs);
     uint32_t FsNumTex   = CountStageTextures (Draw.FsTextures);
     uint32_t FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers);
     Cs.EmitReg (REG_A6XX_SP_PS_CONST_CONFIG,
@@ -1819,10 +1869,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Fs.InstrLenUnits);
     Cs.EmitReg (REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
     Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsSlice.GpuIova);
-    Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_PARAM, 0u);
-    Cs.EmitReg64 (REG_A6XX_SP_PS_PVT_MEM_BASE, 0ULL);
-    Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_SIZE, 0u);
-    Cs.EmitReg (REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET, 0u);
+    EmitStagePvtMem (Cs, Pool, Fs, REG_A6XX_SP_PS_PVT_MEM_PARAM, REG_A6XX_SP_PS_PVT_MEM_BASE,
+                     REG_A6XX_SP_PS_PVT_MEM_SIZE, REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET);
     Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL,
                 A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) | ((Fs.TotalIn != 0u) ? A6XX_SP_PS_WAVE_CNTL_VARYINGS : 0u));
 
@@ -1845,38 +1893,66 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
 
     // FS input barycentric & sysval registers (SP_REG_PROG_ID_0..2, RB_INTERP_CNTL, GRAS_CL_INTERP_CNTL, VPC_PS_CNTL).
-    uint8_t IjPerspPixel = Fs.IjRegId[0];
-    uint8_t IjLinearPix  = Fs.IjRegId[3];
-    bool    UsesIjPersp  = (IjPerspPixel != kInvalidReg);
-    bool    UsesIjLinear = (IjLinearPix != kInvalidReg);
-    uint8_t FragCoordReg = Fs.UsesFragCoord ? Fs.FragCoordRegId : kInvalidReg;
+    uint8_t IjPerspPixel    = Fs.IjRegId[0];
+    uint8_t IjPerspCentroid = Fs.IjRegId[1];
+    uint8_t IjPerspSample   = Fs.IjRegId[2];
+    uint8_t IjLinearPix     = Fs.IjRegId[3];
+    uint8_t IjLinearCent    = Fs.IjRegId[4];
+    uint8_t IjLinearSample  = Fs.IjRegId[5];
 
-    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_0,
-                A6XX_SP_REG_PROG_ID_0_FACEREGID (kInvalidReg) | A6XX_SP_REG_PROG_ID_0_SAMPLEID (kInvalidReg) |
-                  A6XX_SP_REG_PROG_ID_0_SAMPLEMASK (kInvalidReg) | A6XX_SP_REG_PROG_ID_0_CENTERRHW (kInvalidReg));
+    bool UsesIjPersp         = (IjPerspPixel != kInvalidReg);
+    bool UsesIjPerspCentroid = (IjPerspCentroid != kInvalidReg);
+    bool UsesIjPerspSample   = (IjPerspSample != kInvalidReg);
+    bool UsesIjLinear        = (IjLinearPix != kInvalidReg);
+    bool UsesIjLinearCent    = (IjLinearCent != kInvalidReg);
+    bool UsesIjLinearSample  = (IjLinearSample != kInvalidReg);
+    bool UsesAnyIj =
+      UsesIjPersp || UsesIjPerspCentroid || UsesIjPerspSample || UsesIjLinear || UsesIjLinearCent || UsesIjLinearSample;
+
+    uint8_t CoordMask  = Fs.UsesFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
+    uint8_t XyCoordReg = (Fs.UsesFragCoord && ((CoordMask & 0x3u) != 0u)) ? Fs.FragCoordRegId : kInvalidReg;
+    uint8_t ZwCoordReg =
+      (Fs.UsesFragCoord && ((CoordMask & 0xCu) != 0u)) ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
+    bool UsesFace     = (Fs.FaceRegId != kInvalidReg);
+    bool UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
+    bool UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
+
+    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_0, A6XX_SP_REG_PROG_ID_0_FACEREGID (Fs.FaceRegId) |
+                                             A6XX_SP_REG_PROG_ID_0_SAMPLEID (Fs.SampleIdRegId) |
+                                             A6XX_SP_REG_PROG_ID_0_SAMPLEMASK (Fs.SampleMaskRegId) |
+                                             A6XX_SP_REG_PROG_ID_0_CENTERRHW (kInvalidReg));
     Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_1, A6XX_SP_REG_PROG_ID_1_IJ_PERSP_PIXEL (IjPerspPixel) |
                                              A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_PIXEL (IjLinearPix) |
-                                             A6XX_SP_REG_PROG_ID_1_IJ_PERSP_CENTROID (Fs.IjRegId[1]) |
-                                             A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_CENTROID (Fs.IjRegId[4]));
-    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_2, A6XX_SP_REG_PROG_ID_2_IJ_PERSP_SAMPLE (Fs.IjRegId[2]) |
-                                             A6XX_SP_REG_PROG_ID_2_IJ_LINEAR_SAMPLE (Fs.IjRegId[5]) |
-                                             A6XX_SP_REG_PROG_ID_2_XYCOORDREGID (FragCoordReg) |
-                                             A6XX_SP_REG_PROG_ID_2_ZWCOORDREGID (kInvalidReg));
+                                             A6XX_SP_REG_PROG_ID_1_IJ_PERSP_CENTROID (IjPerspCentroid) |
+                                             A6XX_SP_REG_PROG_ID_1_IJ_LINEAR_CENTROID (IjLinearCent));
+    Cs.EmitReg (REG_A6XX_SP_REG_PROG_ID_2, A6XX_SP_REG_PROG_ID_2_IJ_PERSP_SAMPLE (IjPerspSample) |
+                                             A6XX_SP_REG_PROG_ID_2_IJ_LINEAR_SAMPLE (IjLinearSample) |
+                                             A6XX_SP_REG_PROG_ID_2_XYCOORDREGID (XyCoordReg) |
+                                             A6XX_SP_REG_PROG_ID_2_ZWCOORDREGID (ZwCoordReg));
 
     uint32_t InterpCntl = (UsesIjPersp ? A6XX_RB_INTERP_CNTL_IJ_PERSP_PIXEL : 0u) |
+                          (UsesIjPerspCentroid ? A6XX_RB_INTERP_CNTL_IJ_PERSP_CENTROID : 0u) |
+                          (UsesIjPerspSample ? A6XX_RB_INTERP_CNTL_IJ_PERSP_SAMPLE : 0u) |
                           (UsesIjLinear ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_PIXEL : 0u) |
-                          (Fs.UsesFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (0xFu) : 0u);
-    Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL, InterpCntl | ((Fs.TotalIn != 0u) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
+                          (UsesIjLinearCent ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_CENTROID : 0u) |
+                          (UsesIjLinearSample ? A6XX_RB_INTERP_CNTL_IJ_LINEAR_SAMPLE : 0u) |
+                          (Fs.UsesFragCoord ? A6XX_RB_INTERP_CNTL_COORD_MASK (CoordMask) : 0u);
+    Cs.EmitReg (REG_A6XX_RB_INTERP_CNTL,
+                InterpCntl |
+                  (((Fs.TotalIn != 0u) || UsesAnyIj || Fs.UsesFragCoord) ? A6XX_RB_INTERP_CNTL_INTERP_EN : 0u));
     Cs.EmitReg (REG_A6XX_GRAS_CL_INTERP_CNTL, InterpCntl);
     Cs.EmitReg (REG_A6XX_RB_PS_INPUT_CNTL,
-                Fs.UsesFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u);
+                (Fs.UsesFragCoord ? A6XX_RB_PS_INPUT_CNTL_FRAGCOORDSAMPLEMODE (FRAGCOORD_CENTER) : 0u) |
+                  (UsesFace ? A6XX_RB_PS_INPUT_CNTL_FACENESS : 0u) |
+                  (UsesSampleId ? A6XX_RB_PS_INPUT_CNTL_SAMPLEID : 0u) |
+                  (UsesSampMask ? A6XX_RB_PS_INPUT_CNTL_SAMPLEMASK : 0u));
     Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_CNTL, ((Fs.HasKill || FsWritesZ) ? A6XX_RB_PS_OUTPUT_CNTL_FRAG_WRITES_Z : 0u));
     Cs.EmitReg (REG_A6XX_VPC_PS_CNTL, A6XX_VPC_PS_CNTL_NUMNONPOSVAR (Fs.TotalIn) | A6XX_VPC_PS_CNTL_PRIMIDLOC (0xFFu) |
                                         ((Fs.TotalIn != 0u) ? A6XX_VPC_PS_CNTL_VARYING : 0u) |
                                         A6XX_VPC_PS_CNTL_VIEWIDLOC (0xFFu));
     Cs.EmitReg (REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
                 A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
-                  (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
+                  (UsesAnyIj ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
 
     // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
     uint32_t InterpModes[8] = {};

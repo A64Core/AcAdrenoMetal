@@ -76,11 +76,17 @@ struct AcCompiledShader {
   // Vertex / Fragment IO linkage metadata.
   std::vector<AcIr3IoReg> Inputs;
   std::vector<AcIr3IoReg> Outputs;
-  uint32_t                TotalIn        = 0;
-  uint8_t                 PosRegId       = 0xFCu;
-  uint8_t                 PsizeRegId     = 0xFCu;
-  uint8_t                 FragCoordRegId = 0xFCu;
-  uint8_t                 IjRegId[6]     = {0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu};
+  uint32_t                TotalIn           = 0;
+  uint32_t                PvtMemSize        = 0;
+  bool                    PvtMemPerWave     = false;
+  uint8_t                 PosRegId          = 0xFCu;
+  uint8_t                 PsizeRegId        = 0xFCu;
+  uint8_t                 FragCoordRegId    = 0xFCu;
+  uint8_t                 FragCoordCompMask = 0u;
+  uint8_t                 FaceRegId         = 0xFCu;
+  uint8_t                 SampleIdRegId     = 0xFCu;
+  uint8_t                 SampleMaskRegId   = 0xFCu;
+  uint8_t                 IjRegId[6]        = {0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu, 0xFCu};
 
   std::string Disassembly;
 };

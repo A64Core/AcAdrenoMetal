@@ -461,7 +461,11 @@ AcAirModule::ParseAirMetadata (const std::string &ExpectedEntryName, std::string
         } else if (Tag == "air.read_write") {
           Arg.Access = AcResourceAccess::ReadWrite;
         } else if (Tag == "air.sample") {
-          Arg.Access = AcResourceAccess::Sample;
+          if (Arg.Kind == AcBindingKind::FragmentInput) {
+            Arg.InterpLoc = AcInterpLocation::Sample;
+          } else {
+            Arg.Access = AcResourceAccess::Sample;
+          }
         } else if (Tag == "air.flat") {
           Arg.InterpMode = AcInterpMode::Flat;
         } else if (Tag == "air.no_perspective") {

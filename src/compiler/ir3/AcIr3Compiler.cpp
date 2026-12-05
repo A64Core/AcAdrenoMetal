@@ -49,6 +49,8 @@ ExtractVariantMetadata (struct ir3_shader_variant *V, const AcShaderBindingMap &
   Out->HasKill          = V->has_kill;
   Out->NeedPixLod       = V->need_pixlod;
   Out->TotalIn          = V->total_in;
+  Out->PvtMemSize       = V->pvtmem_size;
+  Out->PvtMemPerWave    = V->pvtmem_per_wave;
 
   const struct ir3_const_state *Cs = ir3_const_state (V);
   if (Cs != nullptr) {
@@ -95,8 +97,9 @@ ExtractVariantMetadata (struct ir3_shader_variant *V, const AcShaderBindingMap &
       }
     } else if (V->type == MESA_SHADER_FRAGMENT) {
       if (Io.Slot == SYSTEM_VALUE_FRAG_COORD) {
-        Out->UsesFragCoord  = true;
-        Out->FragCoordRegId = Io.RegId;
+        Out->UsesFragCoord     = true;
+        Out->FragCoordRegId    = Io.RegId;
+        Out->FragCoordCompMask = (V->fragcoord_compmask != 0u) ? V->fragcoord_compmask : Io.CompMask;
       }
     }
   }
@@ -128,6 +131,9 @@ ExtractVariantMetadata (struct ir3_shader_variant *V, const AcShaderBindingMap &
     for (unsigned i = 0; i < 6u; ++i) {
       Out->IjRegId[i] = static_cast<uint8_t> (ir3_find_sysval_regid (V, kIjSysVals[i]));
     }
+    Out->FaceRegId       = static_cast<uint8_t> (ir3_find_sysval_regid (V, SYSTEM_VALUE_FRONT_FACE));
+    Out->SampleIdRegId   = static_cast<uint8_t> (ir3_find_sysval_regid (V, SYSTEM_VALUE_SAMPLE_ID));
+    Out->SampleMaskRegId = static_cast<uint8_t> (ir3_find_sysval_regid (V, SYSTEM_VALUE_SAMPLE_MASK_IN));
   } else if (V->type == MESA_SHADER_COMPUTE) {
     Out->WorkgroupSize[0]   = V->local_size[0];
     Out->WorkgroupSize[1]   = V->local_size[1];
@@ -156,6 +162,9 @@ AcIr3Compiler::AcIr3Compiler (uint64_t ChipId) : mChipId (ChipId)
   if (mDevInfo->chip == 0u) {
     return;
   }
+
+  // Disable FS texture prefetch until initial-tex-load command registers are emitted.
+  mDevInfo->props.has_fs_tex_prefetch = false;
 
   const char *Name = fd_dev_name (mDevId);
   mGpuName         = (Name != nullptr) ? Name : "FD6XX";
@@ -221,8 +230,10 @@ AcIr3Compiler::CompileAirModule (AcAirModule &AirMod, const AcCompileOptions &Op
   if (Nir->info.stage == MESA_SHADER_VERTEX || Nir->info.stage == MESA_SHADER_FRAGMENT) {
     nir_assign_io_var_locations (Nir, nir_var_shader_in);
     nir_assign_io_var_locations (Nir, nir_var_shader_out);
-    NIR_PASS (_, Nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, ir3_glsl_type_size,
-              (nir_lower_io_options)0);
+    nir_lower_io_options IoOpts = (Nir->info.stage == MESA_SHADER_FRAGMENT)
+                                    ? nir_lower_io_use_interpolated_input_intrinsics
+                                    : static_cast<nir_lower_io_options> (0);
+    NIR_PASS (_, Nir, nir_lower_io, nir_var_shader_in | nir_var_shader_out, ir3_glsl_type_size, IoOpts);
   }
 
   NIR_PASS (_, Nir, nir_lower_system_values);

@@ -566,19 +566,25 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
         std::string      Name  = ArgInfo.ArgName.empty () ? ("in_" + std::to_string (Slot)) : ArgInfo.ArgName;
         nir_variable    *Var   = nir_variable_create (mSh, nir_var_shader_in, VarTy, Name.c_str ());
         Var->data.location     = VARYING_SLOT_VAR0 + Slot;
-        switch (ArgInfo.InterpMode) {
-          case AcInterpMode::Flat:
-            Var->data.interpolation = INTERP_MODE_FLAT;
-            break;
-          case AcInterpMode::NoPerspective:
-            Var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
-            break;
-          default:
-            Var->data.interpolation = INTERP_MODE_SMOOTH;
-            break;
+        if (glsl_type_is_integer (VarTy)) {
+          Var->data.interpolation = INTERP_MODE_FLAT;
+        } else {
+          switch (ArgInfo.InterpMode) {
+            case AcInterpMode::Flat:
+              Var->data.interpolation = INTERP_MODE_FLAT;
+              break;
+            case AcInterpMode::NoPerspective:
+              Var->data.interpolation = INTERP_MODE_NOPERSPECTIVE;
+              break;
+            default:
+              Var->data.interpolation = INTERP_MODE_SMOOTH;
+              break;
+          }
         }
         if (ArgInfo.InterpLoc == AcInterpLocation::Centroid) {
           Var->data.centroid = 1;
+        } else if (ArgInfo.InterpLoc == AcInterpLocation::Sample) {
+          Var->data.sample = 1;
         }
         nir_def *Val     = nir_load_var (&mB, Var);
         mValues[LlvmArg] = AcNirVal::FromDef (Val);

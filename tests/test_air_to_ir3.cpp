@@ -224,6 +224,26 @@ entry:
       fprintf (stderr, "FAIL: synthetic '%s': %s\n", C.Name, Err.c_str ());
       return false;
     }
+    if (std::string (C.Name) == "quad_fs") {
+      if (Out.IjRegId[0] == 0xFCu) {
+        fprintf (stderr, "FAIL: quad_fs did not allocate IJ_PERSP_PIXEL barycentric register\n");
+        return false;
+      }
+      bool FoundSmooth = false;
+      for (const auto &In : Out.Inputs) {
+        if (!In.SysVal && In.Bary && !In.Flat) {
+          FoundSmooth = true;
+        }
+      }
+      if (!FoundSmooth) {
+        fprintf (stderr, "FAIL: quad_fs perspective varying was unexpectedly lowered as flat\n");
+        return false;
+      }
+      if (Out.Disassembly.find ("bary.f") == std::string::npos) {
+        fprintf (stderr, "FAIL: quad_fs disassembly missing bary.f:\n%s\n", Out.Disassembly.c_str ());
+        return false;
+      }
+    }
     printf ("PASS: synthetic %-14s -> %3zu dwords, fullreg=%u, halfreg=%u, constlen=%u\n", C.Name,
             Out.IsaDwords.size (), Out.FullRegCount, Out.HalfRegCount, Out.ConstLenVec4);
   }
