@@ -780,6 +780,50 @@ UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledS
   return true;
 }
 
+uint32_t
+CountStageTextures (const AcCompiledShader &Shader, const std::vector<AcTextureBinding> &Textures)
+{
+  uint32_t Max = 0u;
+  for (const auto &T : Textures) {
+    if (T.Slot < 128u) {
+      Max = std::max (Max, T.Slot + 1u);
+    }
+  }
+  for (const auto &In : Shader.Bindings.Inputs) {
+    if ((In.Kind == AcBindingKind::Texture) && !In.Unused && (In.LocationIndex < 128u)) {
+      Max = std::max (Max, In.LocationIndex + 1u);
+    }
+  }
+  return Max;
+}
+
+uint32_t
+CountStageSamplers (const AcCompiledShader &Shader, const std::vector<AcAirSamplerDesc> &ExternalSamplers,
+                    uint32_t NumTex)
+{
+  uint32_t Max = 0u;
+  for (const auto &S : ExternalSamplers) {
+    if (S.Slot < 16u) {
+      Max = std::max (Max, S.Slot + 1u);
+    }
+  }
+  for (const auto &S : Shader.Bindings.EmbeddedSamplers) {
+    if (S.Slot < 16u) {
+      Max = std::max (Max, S.Slot + 1u);
+    }
+  }
+  for (const auto &In : Shader.Bindings.Inputs) {
+    if ((In.Kind == AcBindingKind::Sampler) && !In.Unused && (In.LocationIndex < 16u)) {
+      Max = std::max (Max, In.LocationIndex + 1u);
+    }
+  }
+  // Ensure at least SAMP[0] exists whenever textures are bound so isam/getsize never read OOB.
+  if ((NumTex > 0u) && (Max == 0u)) {
+    Max = 1u;
+  }
+  return Max;
+}
+
 // Uploads texture and sampler descriptor tables (merging external samplers + embedded constexpr samplers).
 bool
 UploadStageTexturesAndSamplers (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader,
@@ -788,23 +832,15 @@ UploadStageTexturesAndSamplers (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCom
                                 enum a6xx_state_block TexBlock, uint32_t RegTexBase, uint32_t RegSampBase,
                                 std::string *OutError)
 {
-  uint32_t MaxTexSlot = 0u;
-  for (const auto &T : Textures) {
-    MaxTexSlot = std::max (MaxTexSlot, T.Slot + 1u);
-  }
-
-  uint32_t MaxSampSlot = 0u;
-  for (const auto &S : ExternalSamplers) {
-    MaxSampSlot = std::max (MaxSampSlot, S.Slot + 1u);
-  }
-  for (const auto &S : Shader.Bindings.EmbeddedSamplers) {
-    MaxSampSlot = std::max (MaxSampSlot, S.Slot + 1u);
-  }
+  uint32_t MaxTexSlot  = CountStageTextures (Shader, Textures);
+  uint32_t MaxSampSlot = CountStageSamplers (Shader, ExternalSamplers, MaxTexSlot);
 
   if (MaxTexSlot > 0u) {
     std::vector<uint32_t> TexTable (MaxTexSlot * 16u, 0u);
     for (const auto &T : Textures) {
-      EncodeA6xxTexConst2D (&TexTable[T.Slot * 16u], T);
+      if (T.Slot < MaxTexSlot) {
+        EncodeA6xxTexConst2D (&TexTable[T.Slot * 16u], T);
+      }
     }
     AcPoolSlice Slice;
     if (!Pool.Upload (TexTable.data (), TexTable.size () * sizeof (uint32_t), 64u, &Slice)) {
@@ -813,15 +849,26 @@ UploadStageTexturesAndSamplers (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCom
     }
     Cs.EmitReg64 (RegTexBase, Slice.GpuIova);
     EmitLoadState6Indirect (Cs, LoadOpcode, ST6_CONSTANTS, TexBlock, 0u, MaxTexSlot, Slice.GpuIova);
+  } else {
+    Cs.EmitReg64 (RegTexBase, 0ULL);
   }
 
   if (MaxSampSlot > 0u) {
     std::vector<uint32_t> SampTable (MaxSampSlot * 4u, 0u);
+    AcAirSamplerDesc      DefaultSamp;
+    for (uint32_t s = 0; s < MaxSampSlot; ++s) {
+      DefaultSamp.Slot = s;
+      EncodeA6xxTexSampler (&SampTable[s * 4u], DefaultSamp);
+    }
     for (const auto &S : ExternalSamplers) {
-      EncodeA6xxTexSampler (&SampTable[S.Slot * 4u], S);
+      if (S.Slot < MaxSampSlot) {
+        EncodeA6xxTexSampler (&SampTable[S.Slot * 4u], S);
+      }
     }
     for (const auto &S : Shader.Bindings.EmbeddedSamplers) {
-      EncodeA6xxTexSampler (&SampTable[S.Slot * 4u], S);
+      if (S.Slot < MaxSampSlot) {
+        EncodeA6xxTexSampler (&SampTable[S.Slot * 4u], S);
+      }
     }
     AcPoolSlice Slice;
     if (!Pool.Upload (SampTable.data (), SampTable.size () * sizeof (uint32_t), 64u, &Slice)) {
@@ -830,32 +877,11 @@ UploadStageTexturesAndSamplers (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCom
     }
     Cs.EmitReg64 (RegSampBase, Slice.GpuIova);
     EmitLoadState6Indirect (Cs, LoadOpcode, ST6_SHADER, TexBlock, 0u, MaxSampSlot, Slice.GpuIova);
+  } else {
+    Cs.EmitReg64 (RegSampBase, 0ULL);
   }
 
   return true;
-}
-
-uint32_t
-CountStageTextures (const std::vector<AcTextureBinding> &Textures)
-{
-  uint32_t Max = 0u;
-  for (const auto &T : Textures) {
-    Max = std::max (Max, T.Slot + 1u);
-  }
-  return Max;
-}
-
-uint32_t
-CountStageSamplers (const AcCompiledShader &Shader, const std::vector<AcAirSamplerDesc> &ExternalSamplers)
-{
-  uint32_t Max = 0u;
-  for (const auto &S : ExternalSamplers) {
-    Max = std::max (Max, S.Slot + 1u);
-  }
-  for (const auto &S : Shader.Bindings.EmbeddedSamplers) {
-    Max = std::max (Max, S.Slot + 1u);
-  }
-  return Max;
 }
 
 // Rounds shader constant-file length up to the 4-vec4 hardware granule required by SP_*_CONST_CONFIG.
@@ -1158,8 +1184,8 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   Cs.EmitReg (REG_A6XX_SP_CS_CONST_CONFIG,
               A6XX_SP_CS_CONST_CONFIG_CONSTLEN (ConstLen) | A6XX_SP_CS_CONST_CONFIG_ENABLED);
 
-  uint32_t NumTex  = CountStageTextures (Desc.Textures);
-  uint32_t NumSamp = CountStageSamplers (Shader, Desc.Samplers);
+  uint32_t NumTex  = CountStageTextures (Shader, Desc.Textures);
+  uint32_t NumSamp = CountStageSamplers (Shader, Desc.Samplers, NumTex);
   uint32_t NumUav  = NumTex;
   Cs.EmitReg (REG_A6XX_SP_CS_CONFIG, A6XX_SP_CS_CONFIG_ENABLED | A6XX_SP_CS_CONFIG_NTEX (NumTex) |
                                        A6XX_SP_CS_CONFIG_NSAMP (NumSamp) | A6XX_SP_CS_CONFIG_NUAV (NumUav));
@@ -1815,8 +1841,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
     // ---- Vertex Shader Program State ----
     uint32_t VsConstLen = ComputeA6xxConstLen (Vs);
-    uint32_t VsNumTex   = CountStageTextures (Draw.VsTextures);
-    uint32_t VsNumSamp  = CountStageSamplers (Vs, Draw.VsSamplers);
+    uint32_t VsNumTex   = CountStageTextures (Vs, Draw.VsTextures);
+    uint32_t VsNumSamp  = CountStageSamplers (Vs, Draw.VsSamplers, VsNumTex);
     Cs.EmitReg (REG_A6XX_SP_VS_CONST_CONFIG,
                 A6XX_SP_VS_CONST_CONFIG_CONSTLEN (VsConstLen) | A6XX_SP_VS_CONST_CONFIG_ENABLED);
     Cs.EmitReg (REG_A6XX_SP_VS_CONFIG,
@@ -1864,17 +1890,24 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       }
     }
 
+    // Emit non-position varyings first (in ascending VPC outloc order), then VARYING_SLOT_POS last.
+    uint8_t PosRegId = kInvalidReg;
     for (const auto &Out : Vs.Outputs) {
       if (Out.Slot == VARYING_SLOT_POS) {
-        PosVpcLoc = static_cast<uint8_t> (NextVpcLoc);
-        Links.push_back ({Out.RegId, 0xFu, PosVpcLoc});
-        NextVpcLoc += 4u;
+        PosRegId = Out.RegId;
       } else {
         auto It = FsSlotInfo.find (Out.Slot);
         if (It != FsSlotInfo.end ()) {
           Links.push_back ({Out.RegId, It->second.CompMask, It->second.InLoc});
         }
       }
+    }
+    std::sort (Links.begin (), Links.end (),
+               [] (const VsOutLink &A, const VsOutLink &B) { return A.OutLoc < B.OutLoc; });
+    if (PosRegId != kInvalidReg) {
+      PosVpcLoc = static_cast<uint8_t> (std::max<uint32_t> (NextVpcLoc, Fs.TotalIn));
+      Links.push_back ({PosRegId, 0xFu, PosVpcLoc});
+      NextVpcLoc = static_cast<uint32_t> (PosVpcLoc) + 4u;
     }
     if (PosVpcLoc == 0xFFu) {
       PosVpcLoc = 0u;
@@ -2040,8 +2073,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
     // ---- Fragment Shader Program State ----
     uint32_t FsConstLen = ComputeA6xxConstLen (Fs);
-    uint32_t FsNumTex   = CountStageTextures (Draw.FsTextures);
-    uint32_t FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers);
+    uint32_t FsNumTex   = CountStageTextures (Fs, Draw.FsTextures);
+    uint32_t FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers, FsNumTex);
     Cs.EmitReg (REG_A6XX_SP_PS_CONST_CONFIG,
                 A6XX_SP_PS_CONST_CONFIG_CONSTLEN (FsConstLen) | A6XX_SP_PS_CONST_CONFIG_ENABLED);
     Cs.EmitReg (REG_A6XX_SP_PS_CONFIG,

@@ -1723,7 +1723,7 @@ AirToNirTranslator::TranslateTextureRead (llvm::CallBase &Call, llvm::StringRef 
   Tex->is_array          = IsArray;
   Tex->coord_components  = Coord->num_components;
   Tex->texture_index     = TexPtr.Slot;
-  Tex->sampler_index     = TexPtr.Slot;
+  Tex->sampler_index     = 0u;
 
   llvm::Type *ColorTy = Call.getType ();
   if (auto *RetSt = llvm::dyn_cast<llvm::StructType> (ColorTy)) {
