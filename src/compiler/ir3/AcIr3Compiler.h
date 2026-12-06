@@ -60,6 +60,8 @@ struct AcCompiledShader {
   bool     HasKill          = false;
   bool     NeedPixLod       = false;
   bool     UsesFragCoord    = false;
+  bool     UsesFbRead       = false;
+  uint32_t FbReadTexSlot    = UINT32_MAX;
 
   // Constant buffer layout exported by ir3.
   uint32_t                   DriverParamsOffsetVec4 = 0;

@@ -54,6 +54,8 @@ ExtractVariantMetadata (struct ir3_shader_variant *V, const AcShaderBindingMap &
   Out->HasSamp            = V->num_samp > 0;
   Out->HasKill            = V->has_kill;
   Out->NeedPixLod         = V->need_pixlod;
+  Out->UsesFbRead         = V->fb_read;
+  Out->FbReadTexSlot      = (V->fb_read && (V->num_samp > 0)) ? static_cast<uint32_t> (V->num_samp - 1) : UINT32_MAX;
   Out->TotalIn            = V->total_in;
   Out->PvtMemSize         = V->pvtmem_size;
   Out->PvtMemPerWave      = V->pvtmem_per_wave;

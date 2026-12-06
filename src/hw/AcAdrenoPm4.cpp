@@ -982,6 +982,9 @@ CountStageSamplers (const AcCompiledShader &Shader, const std::vector<AcAirSampl
       Max = std::max (Max, In.LocationIndex + 1u);
     }
   }
+  if (Shader.UsesFbRead && (Shader.FbReadTexSlot < 16u)) {
+    Max = std::max (Max, Shader.FbReadTexSlot + 1u);
+  }
   // Ensure at least SAMP[0] exists whenever textures are bound so isam/getsize never read OOB.
   if ((NumTex > 0u) && (Max == 0u)) {
     Max = 1u;
@@ -2377,10 +2380,34 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     }
 
     if (HasFs) {
-      const AcCompiledShader &Fs         = *Draw.FragmentShader;
-      uint32_t                FsConstLen = ComputeA6xxConstLen (Fs);
-      uint32_t                FsNumTex   = CountStageTextures (Fs, Draw.FsTextures);
-      uint32_t                FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers, FsNumTex);
+      const AcCompiledShader              &Fs = *Draw.FragmentShader;
+      std::vector<AcTextureBinding>        FsTexStorage;
+      const std::vector<AcTextureBinding> *FsTexPtr = &Draw.FsTextures;
+      if (Fs.UsesFbRead && (Fs.FbReadTexSlot != UINT32_MAX) && !Rts.empty ()) {
+        // Flush prior RB color writes from CCU to SYSMEM and invalidate UCHE so TPL1 reads up-to-date RT0 pixels.
+        Cs.EmitWaitForIdle ();
+        if (Pass.ScratchTsIova != 0ULL) {
+          Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 2u);
+        }
+        Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
+        Cs.EmitEventWrite (CACHE_INVALIDATE);
+        Cs.EmitWaitForIdle ();
+
+        FsTexStorage = Draw.FsTextures;
+        AcTextureBinding FbTex;
+        FbTex.Slot        = Fs.FbReadTexSlot;
+        FbTex.GpuIova     = Rts[0].GpuIova;
+        FbTex.Width       = Rts[0].Width;
+        FbTex.Height      = Rts[0].Height;
+        FbTex.BytesPerRow = Rts[0].BytesPerRow;
+        FbTex.Format      = Rts[0].Format;
+        FsTexStorage.push_back (FbTex);
+        FsTexPtr = &FsTexStorage;
+      }
+
+      uint32_t FsConstLen = ComputeA6xxConstLen (Fs);
+      uint32_t FsNumTex   = CountStageTextures (Fs, *FsTexPtr);
+      uint32_t FsNumSamp  = CountStageSamplers (Fs, Draw.FsSamplers, FsNumTex);
       Cs.EmitReg (REG_A6XX_RB_PS_MRT_CNTL, A6XX_RB_PS_MRT_CNTL_MRT (NumRts));
       Cs.EmitReg (REG_A6XX_SP_PS_MRT_CNTL, A6XX_SP_PS_MRT_CNTL_MRT (NumRts));
       Cs.EmitReg (REG_A6XX_RB_PS_OUTPUT_MASK, OutMask);
@@ -2521,9 +2548,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                      OutError)) {
         return false;
       }
-      if (!UploadStageTexturesAndSamplers (Cs, Pool, Fs, Draw.FsTextures, Draw.FsSamplers, CP_LOAD_STATE6_FRAG,
-                                           SB6_FS_TEX, REG_A6XX_SP_PS_TEXMEMOBJ_BASE, REG_A6XX_SP_PS_SAMPLER_BASE,
-                                           OutError)) {
+      if (!UploadStageTexturesAndSamplers (Cs, Pool, Fs, *FsTexPtr, Draw.FsSamplers, CP_LOAD_STATE6_FRAG, SB6_FS_TEX,
+                                           REG_A6XX_SP_PS_TEXMEMOBJ_BASE, REG_A6XX_SP_PS_SAMPLER_BASE, OutError)) {
         return false;
       }
     } else {

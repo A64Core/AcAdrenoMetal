@@ -585,6 +585,45 @@ entry:
     printf ("PASS: synthetic sample_grad_fs -> %3zu dwords (samgq verified)\n", Out.IsaDwords.size ());
   }
 
+  // Verify fragment framebuffer fetch ([[color(0)]]) sets UsesFbRead and assigns FbReadTexSlot.
+  {
+    static const char   *kFbFetchIr = R"IR(
+define <4 x float> @fbfetch_fs(<4 x float> %dst) {
+entry:
+  %half = fmul <4 x float> %dst, <float 5.000000e-01, float 5.000000e-01, float 5.000000e-01, float 5.000000e-01>
+  %out = fadd <4 x float> %half, <float 1.000000e-01, float 2.000000e-01, float 3.000000e-01, float 5.000000e-01>
+  ret <4 x float> %out
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @fbfetch_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+)IR";
+    std::vector<uint8_t> FbBc;
+    if (!AssembleIr (kFbFetchIr, FbBc)) {
+      fprintf (stderr, "FAIL: assemble synthetic fbfetch_fs IR\n");
+      return false;
+    }
+    AcAdreno::AcCompileOptions Opts;
+    Opts.CaptureDisassembly = true;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (FbBc.data (), FbBc.size (), "fbfetch_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic fbfetch_fs: %s\n", Err.c_str ());
+      return false;
+    }
+    if (!Out.UsesFbRead || (Out.FbReadTexSlot != 0u)) {
+      fprintf (stderr, "FAIL: synthetic fbfetch_fs expected UsesFbRead=true slot=0 (got %d, %u)\n",
+               Out.UsesFbRead ? 1 : 0, Out.FbReadTexSlot);
+      return false;
+    }
+    printf ("PASS: synthetic fbfetch_fs -> %3zu dwords (fb_read slot=%u verified)\n", Out.IsaDwords.size (),
+            Out.FbReadTexSlot);
+  }
+
   return true;
 }
 

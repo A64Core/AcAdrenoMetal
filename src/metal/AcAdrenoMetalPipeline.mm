@@ -222,8 +222,8 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
       return nil;
     }
     for (const auto &In : _fragmentShader->Bindings.Inputs) {
-      if (In.Kind == AcAdreno::AcBindingKind::RenderTargetInput) {
-        [device logGapOnce:"pso.fbfetch" detail:_fragmentShader->Bindings.EntryName.c_str ()];
+      if ((In.Kind == AcAdreno::AcBindingKind::RenderTargetInput) && (In.LocationIndex > 0u)) {
+        [device logGapOnce:"pso.fbfetch.mrt" detail:_fragmentShader->Bindings.EntryName.c_str ()];
         break;
       }
     }
