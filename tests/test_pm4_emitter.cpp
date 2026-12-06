@@ -523,6 +523,96 @@ keep:
   }
   printf ("PASS: BGR10A2Unorm R2D_FLOAT16 A2D clear validated\n");
 
+  // 7. Verify CompileEmptyFragmentShader, flat varying INTERP_FLAT (1), constant_data ST6_UBO, and 32 KiB shared mem.
+  AcAdreno::AcCompiledShader EmptyFs;
+  if (!Compiler.CompileEmptyFragmentShader (&EmptyFs, &Err) || EmptyFs.IsaDwords.empty ()) {
+    fprintf (stderr, "FAIL: CompileEmptyFragmentShader: %s\n", Err.c_str ());
+    return 1;
+  }
+  AcAdreno::AcPm4Stream      EmptyFsPm4;
+  AcAdreno::AcRenderPassDesc EmptyFsRp;
+  EmptyFsRp.Width            = 64u;
+  EmptyFsRp.Height           = 64u;
+  EmptyFsRp.DepthGpuIova     = 0x100500000ULL;
+  EmptyFsRp.DepthBytesPerRow = 256u;
+  EmptyFsRp.DepthFormat      = AcAdreno::AcPixelFormat::Depth24UnormStencil;
+  EmptyFsRp.ScratchTsIova    = PoolBuf.GpuIova + 448ULL;
+  AcAdreno::AcDrawDesc EmptyFsDraw;
+  EmptyFsDraw.VertexShader   = &VsCompiled;
+  EmptyFsDraw.FragmentShader = &EmptyFs;
+  EmptyFsDraw.VsBuffers      = {{0u, 0x100200000ULL, 4096u}};
+  EmptyFsRp.Draws.push_back (EmptyFsDraw);
+  if (!AcAdreno::EmitSysmemRenderPass (EmptyFsPm4, Pool, EmptyFsRp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(empty_fs): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> EmptyFsRegs;
+  if (!ValidatePm4Stream (EmptyFsPm4.Data (), EmptyFsPm4.Count (), &N4, &N7, &EmptyFsRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegSpPsBaseLo = 0xa983u;
+  if ((EmptyFsRegs[kRegSpPsConfig] == 0u) || (EmptyFsRegs[kRegSpPsBaseLo] == 0u)) {
+    fprintf (stderr, "FAIL: empty_fs SP_PS_CONFIG=0x%x SP_PS_BASE_LO=0x%x\n", EmptyFsRegs[kRegSpPsConfig],
+             EmptyFsRegs[kRegSpPsBaseLo]);
+    return 1;
+  }
+
+  // Verify VPC_VARYING_INTERP_MODE emits INTERP_FLAT (1), not INTERP_ZERO (2).
+  AcAdreno::AcCompiledShader FlatFs = FsCompiled;
+  FlatFs.Inputs.clear ();
+  AcAdreno::AcIr3IoReg FlatIn;
+  FlatIn.Slot     = 32u;
+  FlatIn.InLoc    = 0u;
+  FlatIn.CompMask = 0xFu;
+  FlatIn.Bary     = true;
+  FlatIn.Flat     = true;
+  FlatFs.Inputs.push_back (FlatIn);
+  FlatFs.TotalIn = 4u;
+  AcAdreno::AcPm4Stream      FlatPm4;
+  AcAdreno::AcRenderPassDesc FlatRp = Fmt10Rp;
+  FlatRp.ClearColor                 = false;
+  AcAdreno::AcDrawDesc FlatDraw;
+  FlatDraw.VertexShader   = &VsCompiled;
+  FlatDraw.FragmentShader = &FlatFs;
+  FlatDraw.VsBuffers      = {{0u, 0x100200000ULL, 4096u}};
+  FlatRp.Draws.push_back (FlatDraw);
+  if (!AcAdreno::EmitSysmemRenderPass (FlatPm4, Pool, FlatRp, &Err)) {
+    fprintf (stderr, "FAIL: EmitSysmemRenderPass(flat): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> FlatRegs;
+  if (!ValidatePm4Stream (FlatPm4.Data (), FlatPm4.Count (), &N4, &N7, &FlatRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegVpcVaryingInterpMode0 = 0x9200u;
+  if (FlatRegs[kRegVpcVaryingInterpMode0] != 0x55u) {
+    fprintf (stderr, "FAIL: VPC_VARYING_INTERP_MODE[0] got 0x%x exp 0x55 (4x INTERP_FLAT=1)\n",
+             FlatRegs[kRegVpcVaryingInterpMode0]);
+    return 1;
+  }
+
+  // Verify SP_CS_CNTL_1 SHARED_SIZE clamps 32 KiB to 31 (never overflows 5-bit field to 0).
+  AcAdreno::AcComputeDispatchDesc SharedDesc = CsDesc;
+  SharedDesc.ThreadgroupMemoryBytes          = 32768u;
+  SharedDesc.GridThreads[0]                  = 37u;
+  SharedDesc.GridThreads[1]                  = 19u;
+  SharedDesc.GridThreads[2]                  = 1u;
+  AcAdreno::AcPm4Stream SharedCsPm4;
+  if (!AcAdreno::EmitComputeDispatch (SharedCsPm4, Pool, CsCompiled, SharedDesc, &Err)) {
+    fprintf (stderr, "FAIL: EmitComputeDispatch(32KiB shared): %s\n", Err.c_str ());
+    return 1;
+  }
+  std::unordered_map<uint32_t, uint32_t> SharedCsRegs;
+  if (!ValidatePm4Stream (SharedCsPm4.Data (), SharedCsPm4.Count (), &N4, &N7, &SharedCsRegs)) {
+    return 1;
+  }
+  constexpr uint32_t kRegSpCsCntl1 = 0xa9b1u;
+  if ((SharedCsRegs[kRegSpCsCntl1] & 0x1Fu) != 31u) {
+    fprintf (stderr, "FAIL: SP_CS_CNTL_1.SHARED_SIZE got %u exp 31\n", SharedCsRegs[kRegSpCsCntl1] & 0x1Fu);
+    return 1;
+  }
+  printf ("PASS: empty_fs, INTERP_FLAT (0x55), and SP_CS_CNTL_1 32KiB clamp validated\n");
+
   // Verify SubmitIB mock path.
   AcAdreno::AcPoolSlice IbSlice;
   uint64_t              Fence = 0;

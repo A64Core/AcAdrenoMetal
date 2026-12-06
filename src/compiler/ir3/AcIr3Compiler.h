@@ -64,6 +64,9 @@ struct AcCompiledShader {
   uint32_t                   DriverParamsOffsetVec4 = 0;
   uint32_t                   DriverParamsSizeVec4   = 0;
   uint32_t                   ImmediatesOffsetVec4   = 0;
+  uint32_t                   ConstantDataOffset     = 0;
+  uint32_t                   ConstantDataSize       = 0;
+  int32_t                    ConstsUboIdx           = -1;
   std::vector<uint32_t>      ImmediateDwords;
   std::vector<AcIr3UboRange> UboRanges;
 
@@ -79,6 +82,9 @@ struct AcCompiledShader {
   uint32_t                TotalIn           = 0;
   uint32_t                PvtMemSize        = 0;
   bool                    PvtMemPerWave     = false;
+  uint64_t                PvtMemGpuIova     = 0ULL;
+  uint32_t                PvtMemPerFiber    = 0u;
+  uint32_t                PvtMemPerSp       = 0u;
   uint8_t                 PosRegId          = 0xFCu;
   uint8_t                 PsizeRegId        = 0xFCu;
   uint8_t                 FragCoordRegId    = 0xFCu;
@@ -126,6 +132,9 @@ public:
   // Compiles an already-preprocessed AcAirModule into A6xx ISA.
   bool CompileAirModule (AcAirModule &AirMod, const AcCompileOptions &Options, AcCompiledShader *OutShader,
                          std::string *OutError = nullptr);
+
+  // Compiles a minimal no-op fragment shader (matching Turnip empty_fs) for depth/stencil-only pipelines.
+  bool CompileEmptyFragmentShader (AcCompiledShader *OutShader, std::string *OutError = nullptr);
 
 private:
   uint64_t             mChipId = 0;

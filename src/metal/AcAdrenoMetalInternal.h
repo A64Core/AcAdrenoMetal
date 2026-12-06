@@ -125,6 +125,8 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
               outShader:(std::shared_ptr<AcAdreno::AcCompiledShader> *)outShader
                outError:(std::string *)outError;
 
+- (std::shared_ptr<AcAdreno::AcCompiledShader>)emptyFragmentShader;
+
 @end
 
 @interface AcAdrenoMetalBuffer : _MTLResource <MTLBuffer>

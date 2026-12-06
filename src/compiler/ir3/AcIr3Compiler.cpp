@@ -5,10 +5,12 @@
 
 #include "compiler/ir3/AcIr3Compiler.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include "freedreno/common/freedreno_dev_info.h"
 #include "freedreno/ir3/ir3_compiler.h"
 #include "freedreno/ir3/ir3_nir.h"
@@ -34,29 +36,34 @@ ExtractVariantMetadata (struct ir3_shader_variant *V, const AcShaderBindingMap &
   Out->EntryName = Bindings.EntryName;
   Out->Bindings  = Bindings;
 
-  Out->IsaDwords.assign (V->bin, V->bin + V->info.sizedwords);
-  Out->InstrLenUnits    = V->instrlen;
-  Out->FullRegCount     = static_cast<uint32_t> (V->info.max_reg + 1);
-  Out->HalfRegCount     = static_cast<uint32_t> (V->info.max_half_reg + 1);
-  Out->ConstLenVec4     = V->constlen;
-  Out->BranchStack      = ir3_shader_branchstack_hw (V);
-  Out->NumSamp          = (V->num_samp > 0) ? static_cast<uint32_t> (V->num_samp) : 0u;
-  Out->DoubleThreadsize = V->info.double_threadsize;
-  Out->MergedRegs       = V->mergedregs;
-  Out->EarlyPreamble    = V->early_preamble;
-  Out->NeedFullQuad     = V->need_full_quad;
-  Out->HasSamp          = V->num_samp > 0;
-  Out->HasKill          = V->has_kill;
-  Out->NeedPixLod       = V->need_pixlod;
-  Out->TotalIn          = V->total_in;
-  Out->PvtMemSize       = V->pvtmem_size;
-  Out->PvtMemPerWave    = V->pvtmem_per_wave;
+  size_t TotalDwords = std::max<size_t> (V->info.sizedwords, static_cast<size_t> (V->info.size) / sizeof (uint32_t));
+  Out->IsaDwords.assign (V->bin, V->bin + TotalDwords);
+  Out->InstrLenUnits      = V->instrlen;
+  Out->ConstantDataOffset = V->info.constant_data_offset;
+  Out->ConstantDataSize   = V->constant_data_size;
+  Out->ConstsUboIdx       = -1;
+  Out->FullRegCount       = static_cast<uint32_t> (V->info.max_reg + 1);
+  Out->HalfRegCount       = static_cast<uint32_t> (V->info.max_half_reg + 1);
+  Out->ConstLenVec4       = V->constlen;
+  Out->BranchStack        = ir3_shader_branchstack_hw (V);
+  Out->NumSamp            = (V->num_samp > 0) ? static_cast<uint32_t> (V->num_samp) : 0u;
+  Out->DoubleThreadsize   = V->info.double_threadsize;
+  Out->MergedRegs         = V->mergedregs;
+  Out->EarlyPreamble      = V->early_preamble;
+  Out->NeedFullQuad       = V->need_full_quad;
+  Out->HasSamp            = V->num_samp > 0;
+  Out->HasKill            = V->has_kill;
+  Out->NeedPixLod         = V->need_pixlod;
+  Out->TotalIn            = V->total_in;
+  Out->PvtMemSize         = V->pvtmem_size;
+  Out->PvtMemPerWave      = V->pvtmem_per_wave;
 
   const struct ir3_const_state *Cs = ir3_const_state (V);
   if (Cs != nullptr) {
     Out->DriverParamsOffsetVec4 = Cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
     Out->DriverParamsSizeVec4   = Cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].size_vec4;
     Out->ImmediatesOffsetVec4   = Cs->allocs.max_const_offset_vec4;
+    Out->ConstsUboIdx           = Cs->consts_ubo.idx;
 
     const struct ir3_ubo_analysis_state *Us = &Cs->ubo_state;
     Out->UboRanges.clear ();
@@ -273,6 +280,54 @@ AcIr3Compiler::CompileAirModule (AcAirModule &AirMod, const AcCompileOptions &Op
   }
 
   ExtractVariantMetadata (Variant, AirMod.GetBindings (), OutShader);
+
+  ralloc_free (Variant);
+  ir3_shader_destroy (Shader);
+  return true;
+}
+
+bool
+AcIr3Compiler::CompileEmptyFragmentShader (AcCompiledShader *OutShader, std::string *OutError)
+{
+  if (mCompiler == nullptr) {
+    SetErr (OutError, "AcIr3Compiler is not initialized");
+    return false;
+  }
+  if (OutShader == nullptr) {
+    SetErr (OutError, "Null OutShader");
+    return false;
+  }
+
+  const nir_shader_compiler_options *NirOpts = ir3_get_compiler_options (mCompiler);
+  nir_builder                        FsB = nir_builder_init_simple_shader (MESA_SHADER_FRAGMENT, NirOpts, "empty_fs");
+  nir_shader                        *Nir = FsB.shader;
+  nir_shader_gather_info (Nir, nir_shader_get_entrypoint (Nir));
+
+  struct ir3_shader_options ShaderOpts = {};
+  ir3_finalize_nir (mCompiler, &ShaderOpts.nir_options, Nir);
+
+  struct ir3_shader *Shader = ir3_shader_from_nir (mCompiler, Nir, &ShaderOpts);
+  if (Shader == nullptr) {
+    SetErr (OutError, "ir3_shader_from_nir failed for empty_fs");
+    ralloc_free (Nir);
+    return false;
+  }
+
+  struct ir3_shader_key      Key     = {};
+  struct ir3_shader_variant *Variant = ir3_shader_create_variant (Shader, &Key, false);
+  if ((Variant == nullptr) || (Variant->bin == nullptr) || (Variant->info.sizedwords == 0u)) {
+    SetErr (OutError, "ir3_shader_create_variant failed for empty_fs");
+    if (Variant != nullptr) {
+      ralloc_free (Variant);
+    }
+    ir3_shader_destroy (Shader);
+    return false;
+  }
+
+  AcShaderBindingMap EmptyBindings;
+  EmptyBindings.Stage     = AcShaderStage::Fragment;
+  EmptyBindings.EntryName = "empty_fs";
+  ExtractVariantMetadata (Variant, EmptyBindings, OutShader);
 
   ralloc_free (Variant);
   ir3_shader_destroy (Shader);

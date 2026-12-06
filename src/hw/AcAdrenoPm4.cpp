@@ -854,45 +854,80 @@ EmitLoadState6Direct (AcPm4Stream &Cs, uint32_t Opcode, enum a6xx_state_type Sta
   }
 }
 
-// Builds UBO0 byte payload containing 64-bit GPU IOVAs at offsets matching Bindings.BufferUboOffsets.
+// Builds UBO0 byte payload containing 64-bit GPU IOVAs, uploads UBO descriptors, pushed ranges, and immediates.
 bool
-UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader,
+UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader, uint64_t ShaderIova,
                           const std::vector<AcBufferBinding> &Buffers, uint32_t LoadOpcode,
                           enum a6xx_state_block StateBlock, std::string *OutError)
 {
-  // 1. Upload pushed UBO0 ranges (A6xx const unit = 4 vec4s / 16 dwords per unit for ST6_CONSTANTS).
-  if ((Shader.Bindings.Ubo0SizeBytes > 0u) && !Shader.UboRanges.empty ()) {
-    std::vector<uint8_t> Ubo0 (std::max<uint32_t> (Shader.Bindings.Ubo0SizeBytes, 64u), 0u);
+  auto EmitUboDesc = [&] (uint32_t Slot, uint64_t Iova, uint32_t SizeBytes) {
+    uint32_t SizeVec4 = std::min<uint32_t> (std::max<uint32_t> ((SizeBytes + 15u) / 16u, 1u), 0x7FFFu);
+    uint32_t Desc[2]  = {
+      static_cast<uint32_t> (Iova & 0xFFFFFFFFULL),
+      static_cast<uint32_t> ((Iova >> 32) & 0x1FFFFu) | A6XX_UBO_1_SIZE (SizeVec4),
+    };
+    EmitLoadState6Direct (Cs, LoadOpcode, ST6_UBO, StateBlock, Slot, 1u, Desc, 2u);
+  };
+
+  // 1. Build UBO0 buffer pointer payload and emit both UBO0 descriptor and pushed ranges.
+  std::vector<uint8_t> Ubo0;
+  if (Shader.Bindings.Ubo0SizeBytes > 0u) {
+    Ubo0.assign (std::max<uint32_t> (Shader.Bindings.Ubo0SizeBytes, 64u), 0u);
     for (const auto &Buf : Buffers) {
       auto It = Shader.Bindings.BufferUboOffsets.find (Buf.Slot);
       if ((It != Shader.Bindings.BufferUboOffsets.end ()) && (It->second + 8u <= Ubo0.size ())) {
         std::memcpy (Ubo0.data () + It->second, &Buf.GpuIova, sizeof (Buf.GpuIova));
       }
     }
+    AcPoolSlice Ubo0Slice;
+    if (!Pool.Upload (Ubo0.data (), Ubo0.size (), 64u, &Ubo0Slice)) {
+      SetErr (OutError, "Pool OOM uploading A6xx UBO0 backing");
+      return false;
+    }
+    EmitUboDesc (0u, Ubo0Slice.GpuIova, static_cast<uint32_t> (Ubo0.size ()));
+  }
 
-    for (const auto &Range : Shader.UboRanges) {
-      if (Range.Block != 0u) {
+  // 2. Emit hardware UBO descriptor for shader constant_data appended inside IsaDwords.
+  if ((Shader.ConstsUboIdx >= 0) && (Shader.ConstantDataSize > 0u) && (ShaderIova != 0ULL)) {
+    EmitUboDesc (static_cast<uint32_t> (Shader.ConstsUboIdx), ShaderIova + Shader.ConstantDataOffset,
+                 Shader.ConstantDataSize);
+  }
+
+  // 3. Upload pushed UBO ranges (block 0 buffer pointers and/or constant_data block).
+  const auto  *IsaBytes = reinterpret_cast<const uint8_t *> (Shader.IsaDwords.data ());
+  const size_t IsaTotal = Shader.IsaDwords.size () * sizeof (uint32_t);
+  for (const auto &Range : Shader.UboRanges) {
+    uint32_t RangeBytes = (Range.EndBytes > Range.StartBytes) ? (Range.EndBytes - Range.StartBytes) : 0u;
+    if (RangeBytes == 0u) {
+      continue;
+    }
+    uint32_t              CopyBytes = (RangeBytes + 15u) & ~15u;
+    uint32_t              NumDwords = CopyBytes / 4u;
+    std::vector<uint32_t> UboDwords (NumDwords, 0u);
+
+    if (Range.Block == 0u) {
+      if (Ubo0.empty ()) {
         continue;
       }
-      uint32_t RangeBytes = (Range.EndBytes > Range.StartBytes) ? (Range.EndBytes - Range.StartBytes) : 0u;
-      if (RangeBytes == 0u) {
-        continue;
+      if (Range.StartBytes < Ubo0.size ()) {
+        size_t Avail = std::min<size_t> (CopyBytes, Ubo0.size () - Range.StartBytes);
+        std::memcpy (UboDwords.data (), Ubo0.data () + Range.StartBytes, Avail);
       }
-      // Align copy up to 16-byte vec4 boundary and inline directly via SS6_DIRECT.
-      uint32_t CopyBytes = (RangeBytes + 15u) & ~15u;
-      if (Range.StartBytes + CopyBytes > Ubo0.size ()) {
-        Ubo0.resize (Range.StartBytes + CopyBytes, 0u);
+      EmitLoadState6Direct (Cs, LoadOpcode, ST6_CONSTANTS, StateBlock, Range.OffsetVec4, CopyBytes / 16u,
+                            UboDwords.data (), NumDwords);
+    } else if ((Shader.ConstsUboIdx >= 0) && (Range.Block == static_cast<uint32_t> (Shader.ConstsUboIdx)) &&
+               (Shader.ConstantDataSize > 0u)) {
+      size_t BaseOff = static_cast<size_t> (Shader.ConstantDataOffset) + Range.StartBytes;
+      if (BaseOff < IsaTotal) {
+        size_t Avail = std::min<size_t> (CopyBytes, IsaTotal - BaseOff);
+        std::memcpy (UboDwords.data (), IsaBytes + BaseOff, Avail);
       }
-      uint32_t              NumDwords = CopyBytes / 4u;
-      std::vector<uint32_t> UboDwords (NumDwords, 0u);
-      std::memcpy (UboDwords.data (), Ubo0.data () + Range.StartBytes, CopyBytes);
-      (void)Pool;
       EmitLoadState6Direct (Cs, LoadOpcode, ST6_CONSTANTS, StateBlock, Range.OffsetVec4, CopyBytes / 16u,
                             UboDwords.data (), NumDwords);
     }
   }
 
-  // 2. Upload compiler immediate constants at ImmediatesOffsetVec4.
+  // 4. Upload compiler immediate constants at ImmediatesOffsetVec4.
   if (!Shader.ImmediateDwords.empty ()) {
     uint32_t              NumVec4 = static_cast<uint32_t> ((Shader.ImmediateDwords.size () + 3u) / 4u);
     std::vector<uint32_t> Padded (NumVec4 * 4u, 0u);
@@ -1014,7 +1049,7 @@ ComputeA6xxConstLen (const AcCompiledShader &Shader)
 {
   uint32_t Len = Shader.ConstLenVec4;
   for (const auto &R : Shader.UboRanges) {
-    if ((R.Block == 0u) && (R.EndBytes > R.StartBytes)) {
+    if (R.EndBytes > R.StartBytes) {
       uint32_t Vec4s = ((R.EndBytes - R.StartBytes) + 15u) / 16u;
       Len            = std::max (Len, R.OffsetVec4 + Vec4s);
     }
@@ -1027,7 +1062,7 @@ ComputeA6xxConstLen (const AcCompiledShader &Shader)
   return std::max<uint32_t> (Len, 4u);
 }
 
-// Emits SP_*_PVT_MEM_* registers; allocates scratch backing from Pool when a shader spills to private memory.
+// Emits SP_*_PVT_MEM_* registers; uses device-backed PvtMemGpuIova when available, else allocates from Pool.
 void
 EmitStagePvtMem (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader, uint32_t RegParam,
                  uint32_t RegBase, uint32_t RegSize, uint32_t RegStackOff)
@@ -1040,26 +1075,28 @@ EmitStagePvtMem (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Sh
     return;
   }
 
-  // Per-fiber size is aligned to 512 bytes; per-SP size assumes 16 waves x 128 fibers on A6xx (aligned to 4 KiB).
-  uint32_t    PerFiber = (Shader.PvtMemSize + 511u) & ~511u;
-  uint32_t    PerSp    = (PerFiber * 2048u + 4095u) & ~4095u;
-  uint32_t    TotalSz  = PerSp * 8u;
-  AcPoolSlice Slice;
-  if (!Pool.Alloc (TotalSz, 4096u, &Slice)) {
-    Cs.EmitReg (RegParam, 0u);
-    Cs.EmitReg64 (RegBase, 0ULL);
-    Cs.EmitReg (RegSize, 0u);
-    Cs.EmitReg (RegStackOff, 0u);
-    return;
+  uint32_t PerFiber = (Shader.PvtMemPerFiber != 0u) ? Shader.PvtMemPerFiber : ((Shader.PvtMemSize + 511u) & ~511u);
+  uint32_t PerSp    = (Shader.PvtMemPerSp != 0u) ? Shader.PvtMemPerSp : ((PerFiber * 2048u + 4095u) & ~4095u);
+  uint64_t BaseIova = Shader.PvtMemGpuIova;
+  if (BaseIova == 0ULL) {
+    AcPoolSlice Slice;
+    if (!Pool.Alloc (PerSp * 8u, 4096u, &Slice)) {
+      Cs.EmitReg (RegParam, 0u);
+      Cs.EmitReg64 (RegBase, 0ULL);
+      Cs.EmitReg (RegSize, 0u);
+      Cs.EmitReg (RegStackOff, 0u);
+      return;
+    }
+    BaseIova = Slice.GpuIova;
   }
 
   uint32_t ParamVal = A6XX_SP_PS_PVT_MEM_PARAM_MEMSIZEPERITEM (PerFiber);
   uint32_t SizeVal  = A6XX_SP_PS_PVT_MEM_SIZE_TOTALPVTMEMSIZE (PerSp) |
                       (Shader.PvtMemPerWave ? A6XX_SP_PS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u);
   Cs.EmitReg (RegParam, ParamVal);
-  Cs.EmitReg64 (RegBase, Slice.GpuIova);
+  Cs.EmitReg64 (RegBase, BaseIova);
   Cs.EmitReg (RegSize, SizeVal);
-  Cs.EmitReg (RegStackOff, 0u);
+  Cs.EmitReg (RegStackOff, A6XX_SP_PS_PVT_MEM_STACK_OFFSET_OFFSET (PerSp));
 }
 
 // Emits baseline A6xx gen4 non-context and mode registers matching Mesa fd6_emit_restore.
@@ -1318,6 +1355,12 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   EmitBorderColorBase (Cs, Pool);
   Cs.EmitSetMarker (RM6_COMPUTE);
 
+  // A6xx HW bug workaround (Mesa MR !19023): mirror SP_PS_INSTR_SIZE when CS exceeds instruction cache.
+  if (Shader.InstrLenUnits > kA6xxInstrCacheUnits) {
+    Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Shader.InstrLenUnits);
+    Cs.EmitEventWrite (DEBUG_LABEL);
+  }
+
   // 3. SP_CS_CONST_CONFIG + SP_CS_CONFIG.
   uint32_t ConstLen = ComputeA6xxConstLen (Shader);
   Cs.EmitReg (REG_A6XX_SP_CS_CONST_CONFIG,
@@ -1338,8 +1381,10 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
                                        (Shader.EarlyPreamble ? A6XX_SP_CS_CNTL_0_EARLYPREAMBLE : 0u) |
                                        (Shader.MergedRegs ? A6XX_SP_CS_CNTL_0_MERGEDREGS : 0u));
 
-  uint32_t                 TotalShared = std::max<uint32_t> (Shader.SharedMemBytes, Desc.ThreadgroupMemoryBytes);
-  uint32_t                 SharedKb = std::min<uint32_t> (std::max<uint32_t> ((TotalShared + 1023u) / 1024u, 1u), 32u);
+  // A6XX_SP_CS_CNTL_1.SHARED_SIZE is a 5-bit field encoding (SHARED_SIZE + 1) * 1 KiB (valid 1..31 -> 2..32 KiB).
+  uint32_t TotalShared = Shader.SharedMemBytes + Desc.ThreadgroupMemoryBytes;
+  uint32_t SharedKb =
+    (TotalShared > 0u) ? std::min<uint32_t> (std::max<uint32_t> ((TotalShared - 1u) / 1024u, 1u), 31u) : 1u;
   enum a6xx_const_ram_mode ConstMode =
     (ConstLen > 256u) ? CONSTLEN_512
                       : ((ConstLen > 192u) ? CONSTLEN_256 : ((ConstLen > 128u) ? CONSTLEN_192 : CONSTLEN_128));
@@ -1405,8 +1450,9 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
                           Params, NumVec4 * 4u);
   }
 
-  // 8. Upload UBO0 buffer pointers, immediates, textures, samplers, and CS UAV/IBO descriptors.
-  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER, OutError)) {
+  // 8. Upload UBO0 buffer pointers, constant data UBO, immediates, textures, samplers, and CS UAV/IBO descriptors.
+  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, IsaSlice.GpuIova, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER,
+                                 OutError)) {
     return false;
   }
   if (!UploadStageTexturesAndSamplers (Cs, Pool, Shader, Desc.Textures, Desc.Samplers, CP_LOAD_STATE6_FRAG, SB6_CS_TEX,
@@ -1611,7 +1657,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       break;
     }
   }
-  if (AnyClear || (HasDepth && Pass.ClearDepth) || (HasStencil && Pass.ClearStencil)) {
+  bool ClearPackedStencil = HasDepth && (Pass.DepthFormat == AcPixelFormat::Depth24UnormStencil) && Pass.ClearStencil;
+  if (AnyClear || (HasDepth && Pass.ClearDepth) || ClearPackedStencil || (HasStencil && Pass.ClearStencil)) {
     Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
     if (HasDepth || HasStencil) {
       Cs.EmitEventWrite (PC_CCU_INVALIDATE_DEPTH);
@@ -1621,10 +1668,10 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
     auto EmitA2dSolidFill = [&] (uint64_t DstIova, uint32_t DstPitch, uint32_t W, uint32_t H, enum a6xx_format Fmt,
                                  enum a3xx_color_swap Swap, enum a6xx_sp_a2d_output_ifmt_type OutIfmtType, bool IsSrgb,
-                                 const uint32_t ClearDw[4]) {
+                                 uint32_t WriteMask, const uint32_t ClearDw[4]) {
       enum a6xx_2d_ifmt Ifmt       = ToA6xx2dIfmt (Fmt, IsSrgb);
       uint32_t          A2dBltCntl = A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR | A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (Fmt) |
-                                     A6XX_RB_A2D_BLT_CNTL_MASK (0xFu) | A6XX_RB_A2D_BLT_CNTL_IFMT (Ifmt);
+                                     A6XX_RB_A2D_BLT_CNTL_MASK (WriteMask) | A6XX_RB_A2D_BLT_CNTL_IFMT (Ifmt);
       enum a6xx_format  SpFmt      = (Fmt == FMT6_10_10_10_2_UNORM_DEST) ? FMT6_16_16_16_16_FLOAT : Fmt;
       Cs.Pkt4 (REG_A6XX_RB_A2D_BLT_CNTL, 2u);
       Cs.Emit (A2dBltCntl);
@@ -1632,7 +1679,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       Cs.EmitReg (REG_A6XX_GRAS_A2D_BLT_CNTL, A2dBltCntl);
       Cs.EmitReg (REG_A6XX_SP_A2D_OUTPUT_INFO,
                   A6XX_SP_A2D_OUTPUT_INFO_IFMT_TYPE (OutIfmtType) | A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (SpFmt) |
-                    (IsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) | A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
+                    (IsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) | A6XX_SP_A2D_OUTPUT_INFO_MASK (WriteMask));
       Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (Fmt) |
                                                       A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
                                                       A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (Swap));
@@ -1661,15 +1708,16 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       uint32_t ClearDw[4] = {};
       EncodeA2dClearColor (Rt.Format, Rt.ClearRgba, ClearDw);
       EmitA2dSolidFill (Rt.GpuIova, Rt.BytesPerRow, Rt.Width, Rt.Height, ToA6xxFormat (Rt.Format),
-                        ToA6xxSwap (Rt.Format), ToA6xxOutputIfmtType (Rt.Format), IsSrgbFormat (Rt.Format), ClearDw);
+                        ToA6xxSwap (Rt.Format), ToA6xxOutputIfmtType (Rt.Format), IsSrgbFormat (Rt.Format), 0xFu,
+                        ClearDw);
     }
 
-    if (HasDepth && Pass.ClearDepth) {
+    if (HasDepth && (Pass.ClearDepth || ClearPackedStencil)) {
       uint32_t ClearDw[4] = {};
       if (Pass.DepthFormat == AcPixelFormat::Depth32Float) {
         ClearDw[0] = FloatToU32 (Pass.ClearDepthVal);
         EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_32_FLOAT, WZYX,
-                          OUTPUT_IFMT_2D_FLOAT, false, ClearDw);
+                          OUTPUT_IFMT_2D_FLOAT, false, 0xFu, ClearDw);
       } else {
         float    Clamped = std::min (std::max (Pass.ClearDepthVal, 0.0f), 1.0f);
         uint32_t Z24     = static_cast<uint32_t> (std::lround (Clamped * 16777215.0f)) & 0xFFFFFFu;
@@ -1678,15 +1726,16 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         ClearDw[1]       = (Z24 >> 8) & 0xFFu;
         ClearDw[2]       = (Z24 >> 16) & 0xFFu;
         ClearDw[3]       = Stencil;
+        uint32_t D24Mask = (Pass.ClearDepth ? 0x7u : 0u) | (Pass.ClearStencil ? 0x8u : 0u);
         EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX,
-                          OUTPUT_IFMT_2D_FLOAT, false, ClearDw);
+                          OUTPUT_IFMT_2D_FLOAT, false, D24Mask, ClearDw);
       }
     }
 
     if (HasStencil && Pass.ClearStencil) {
       uint32_t ClearDw[4] = {Pass.ClearStencilVal, 0u, 0u, 0u};
       EmitA2dSolidFill (Pass.StencilGpuIova, StencilPitch, Pass.Width, Pass.Height, FMT6_8_UINT, WZYX,
-                        OUTPUT_IFMT_2D_UINT, false, ClearDw);
+                        OUTPUT_IFMT_2D_UINT, false, 0xFu, ClearDw);
     }
 
     Cs.EmitWaitForIdle ();
@@ -2256,7 +2305,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     // ---- Fragment Shader Program State ----
     EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_GEOM, ST6_SHADER, SB6_VS_SHADER, 0u,
                             std::min (Vs.InstrLenUnits, kA6xxInstrCacheUnits), VsSlice.GpuIova);
-    if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER, OutError)) {
+    if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, VsSlice.GpuIova, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
+                                   OutError)) {
       return false;
     }
     if (!UploadStageTexturesAndSamplers (Cs, Pool, Vs, Draw.VsTextures, Draw.VsSamplers, CP_LOAD_STATE6_GEOM,
@@ -2379,7 +2429,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                   A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_COUNT (0u) |
                     (UsesIjPersp ? 0u : A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL_IJ_WRITE_DISABLE));
 
-      // Varying interpolation modes (default smooth=0, flat=2 per 2-bit slot).
+      // Varying interpolation modes (A6xx a6xx.xml: INTERP_SMOOTH=0, INTERP_FLAT=1, INTERP_ZERO=2, INTERP_ONE=3).
       uint32_t InterpModes[8] = {};
       for (const auto &In : Fs.Inputs) {
         if (!In.SysVal && In.Bary && In.Flat) {
@@ -2387,7 +2437,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
           for (uint32_t c = 0; c < 4u; ++c) {
             if ((In.CompMask & (1u << c)) != 0u) {
               if (Loc < 128u) {
-                InterpModes[Loc / 16u] |= (2u << ((Loc % 16u) * 2u));
+                InterpModes[Loc / 16u] |= (static_cast<uint32_t> (INTERP_FLAT) << ((Loc % 16u) * 2u));
               }
               ++Loc;
             }
@@ -2403,10 +2453,11 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         Cs.Emit (0u);
       }
 
-      // Preload FS shader, UBO0 constants, immediates, and FS textures/samplers.
+      // Preload FS shader, UBO0 constants, constant data UBO, immediates, and FS textures/samplers.
       EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER, 0u,
                               std::min (Fs.InstrLenUnits, kA6xxInstrCacheUnits), FsSlice.GpuIova);
-      if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER, OutError)) {
+      if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, FsSlice.GpuIova, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
+                                     OutError)) {
         return false;
       }
       if (!UploadStageTexturesAndSamplers (Cs, Pool, Fs, Draw.FsTextures, Draw.FsSamplers, CP_LOAD_STATE6_FRAG,

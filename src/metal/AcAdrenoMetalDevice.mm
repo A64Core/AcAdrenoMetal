@@ -644,6 +644,11 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   std::unordered_set<std::string>                                           _loggedGaps;
   std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>                _freePools;
   std::unordered_map<uint64_t, std::shared_ptr<AcAdreno::AcCompiledShader>> _shaderCache;
+  std::shared_ptr<AcAdreno::AcCompiledShader>                               _emptyFragmentShader;
+  AcAdreno::AcGpuBuffer                                                     _pvtMemBuf[2]; // 0=per-fiber, 1=per-wave
+  uint32_t                                                                  _pvtMemPerFiber[2];
+  uint32_t                                                                  _pvtMemPerSp[2];
+  std::vector<AcAdreno::AcGpuBuffer>                                        _retiredPvtMemBufs;
   std::atomic<uint64_t>                                                     _encoderIdCounter;
   std::atomic<int64_t>                                                      _allocatedBytes;
   std::atomic<bool>                                                         _loggedFirstQueue;
@@ -706,6 +711,10 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
   _encoderIdCounter.store (1ULL);
   _allocatedBytes.store (0LL);
+  _pvtMemPerFiber[0] = 0u;
+  _pvtMemPerFiber[1] = 0u;
+  _pvtMemPerSp[0]    = 0u;
+  _pvtMemPerSp[1]    = 0u;
   _loggedFirstQueue.store (false);
   _loggedFirstRenderPso.store (false);
   _loggedFirstComputePso.store (false);
@@ -725,6 +734,18 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
       }
     }
     _freePools.clear ();
+    for (int i = 0; i < 2; ++i) {
+      if (_pvtMemBuf[i].Handle != 0u) {
+        _kmd.FreeBuffer (_pvtMemBuf[i]);
+        _pvtMemBuf[i] = {};
+      }
+    }
+    for (auto &OldBuf : _retiredPvtMemBufs) {
+      if (OldBuf.Handle != 0u) {
+        _kmd.FreeBuffer (OldBuf);
+      }
+    }
+    _retiredPvtMemBufs.clear ();
   }
 
   {
@@ -1001,9 +1022,68 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
     return false;
   }
 
+  // Bind device-level shared private memory BO when shader spills registers (caller holds _compilerMutex).
+  if (Compiled->PvtMemSize > 0u) {
+    [self bindPvtMemLocked:*Compiled];
+  }
+
   _shaderCache[Key] = Compiled;
   *outShader        = std::move (Compiled);
   return true;
+}
+
+- (void)bindPvtMemLocked:(AcAdreno::AcCompiledShader &)shader
+{
+  if (shader.PvtMemSize == 0u) {
+    return;
+  }
+  int      Slot   = shader.PvtMemPerWave ? 1 : 0;
+  uint32_t Needed = (shader.PvtMemSize + 511u) & ~511u;
+  if (_pvtMemPerFiber[Slot] < Needed) {
+    uint32_t Pow2 = 512u;
+    while (Pow2 < Needed) {
+      Pow2 <<= 1u;
+    }
+    // A6xx gen4: up to 8 SP cores x 2048 fibers/SP (16 waves x 128 fibers), per-SP size 4 KiB aligned.
+    uint32_t              PerSp   = (Pow2 * 2048u + 4095u) & ~4095u;
+    size_t                TotalSz = static_cast<size_t> (PerSp) * 8u;
+    AcAdreno::AcGpuBuffer NewBuf;
+    bool                  Ok = false;
+    {
+      std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+      Ok = _kmd.AllocBuffer (TotalSz, true, &NewBuf);
+    }
+    if (!Ok) {
+      char Detail[64];
+      std::snprintf (Detail, sizeof (Detail), "bytes=%u total=%zu", shader.PvtMemSize, TotalSz);
+      [self logGapOnce:"shader.pvtMemOom" detail:Detail];
+      return;
+    }
+    if (_pvtMemBuf[Slot].Handle != 0u) {
+      _retiredPvtMemBufs.push_back (_pvtMemBuf[Slot]);
+    }
+    _pvtMemBuf[Slot]      = NewBuf;
+    _pvtMemPerFiber[Slot] = Pow2;
+    _pvtMemPerSp[Slot]    = PerSp;
+  }
+  shader.PvtMemGpuIova  = _pvtMemBuf[Slot].GpuIova;
+  shader.PvtMemPerFiber = _pvtMemPerFiber[Slot];
+  shader.PvtMemPerSp    = _pvtMemPerSp[Slot];
+}
+
+- (std::shared_ptr<AcAdreno::AcCompiledShader>)emptyFragmentShader
+{
+  std::lock_guard<std::mutex> Lock (_compilerMutex);
+  if (!_emptyFragmentShader) {
+    auto        Empty = std::make_shared<AcAdreno::AcCompiledShader> ();
+    std::string Err;
+    if (_ir3Compiler->CompileEmptyFragmentShader (Empty.get (), &Err)) {
+      _emptyFragmentShader = std::move (Empty);
+    } else {
+      NSLog (@"AcAdrenoMetalDevice: CompileEmptyFragmentShader failed: %s", Err.c_str ());
+    }
+  }
+  return _emptyFragmentShader;
 }
 
 // ============================================================================

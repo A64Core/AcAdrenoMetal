@@ -221,6 +221,9 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
       }
       return nil;
     }
+  } else {
+    // A6xx hardware requires a valid fragment shader base even for depth/stencil-only draws.
+    _fragmentShader = [device emptyFragmentShader];
   }
 
   for (uint32_t rt = 0; rt < 4u; ++rt) {
