@@ -226,10 +226,10 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       continue;
     }
 
-    uint64_t                                      StartTime = mach_absolute_time ();
-    std::unique_ptr<AcAdreno::AcCommandPoolEntry> Pool      = [Cb detachCommandPool];
-    std::vector<AcAdreno::AcCommandOp>            Ops       = [Cb commandOps];
-    std::vector<AcAdreno::AcTrackedBuffer>        Tracked   = [Cb trackedBuffers];
+    uint64_t                                                   StartTime = mach_absolute_time ();
+    std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>> Pools     = [Cb detachCommandPools];
+    std::vector<AcAdreno::AcCommandOp>                         Ops       = [Cb commandOps];
+    std::vector<AcAdreno::AcTrackedBuffer>                     Tracked   = [Cb trackedBuffers];
 
     bool HasAsyncEvent = false;
     for (const auto &Op : Ops) {
@@ -242,8 +242,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
     if (HasAsyncEvent) {
       // Run event-synchronized command buffers asynchronously on the serial worker queue so
       // submitCommandBuffers:count: never blocks or deadlocks cross-queue MTLSharedEvent waits.
-      AcAdreno::AcCommandPoolEntry *RawPool   = Pool.release ();
-      auto                          SharedOps = std::make_shared<std::vector<AcAdreno::AcCommandOp>> (std::move (Ops));
+      auto SharedPools =
+        std::make_shared<std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>> (std::move (Pools));
+      auto SharedOps     = std::make_shared<std::vector<AcAdreno::AcCommandOp>> (std::move (Ops));
       auto SharedTracked = std::make_shared<std::vector<AcAdreno::AcTrackedBuffer>> (std::move (Tracked));
 
       dispatch_async (_completionWorker, ^{
@@ -257,8 +258,10 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
               [_device kmd]->FlushCache (Tb.Handle, 0u, Tb.Size, false);
             }
           }
-          if ((RawPool != nullptr) && (RawPool->Backing.Handle != 0u) && (RawPool->Pool.GetUsedBytes () > 0u)) {
-            [_device kmd]->FlushCache (RawPool->Backing.Handle, 0u, RawPool->Pool.GetUsedBytes (), false);
+          for (const auto &Entry : *SharedPools) {
+            if (Entry && (Entry->Backing.Handle != 0u) && (Entry->Pool.GetUsedBytes () > 0u)) {
+              [_device kmd]->FlushCache (Entry->Backing.Handle, 0u, Entry->Pool.GetUsedBytes (), false);
+            }
           }
         }
 
@@ -334,9 +337,12 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
         uint64_t SchedEnd = mach_absolute_time ();
         [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:ExecErr];
 
-        if (RawPool != nullptr) {
-          [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
+        for (auto &Entry : *SharedPools) {
+          if (Entry) {
+            [_device releaseCommandPool:std::move (Entry)];
+          }
         }
+        SharedPools->clear ();
 
         uint64_t         EndTime = mach_absolute_time ();
         dispatch_queue_t TargetQ = _customCompletionQueue;
@@ -362,8 +368,10 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
           [_device kmd]->FlushCache (Tb.Handle, 0u, Tb.Size, false);
         }
       }
-      if (Pool && (Pool->Backing.Handle != 0u) && (Pool->Pool.GetUsedBytes () > 0u)) {
-        [_device kmd]->FlushCache (Pool->Backing.Handle, 0u, Pool->Pool.GetUsedBytes (), false);
+      for (const auto &Entry : Pools) {
+        if (Entry && (Entry->Backing.Handle != 0u) && (Entry->Pool.GetUsedBytes () > 0u)) {
+          [_device kmd]->FlushCache (Entry->Backing.Handle, 0u, Entry->Pool.GetUsedBytes (), false);
+        }
       }
     }
 
@@ -450,8 +458,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
     uint64_t SchedEnd = mach_absolute_time ();
     [Cb didScheduleWithStartTime:StartTime endTime:SchedEnd error:SubmitErr];
 
-    // Capture pool raw pointer for asynchronous release after GPU fence completion.
-    AcAdreno::AcCommandPoolEntry *RawPool = Pool.release ();
+    // Capture pools for asynchronous release after GPU fence completion.
+    using PoolVec      = std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>;
+    auto SharedPools   = std::make_shared<PoolVec> (std::move (Pools));
     auto SharedTracked = std::make_shared<std::vector<AcAdreno::AcTrackedBuffer>> (std::move (Tracked));
 
     dispatch_async (_completionWorker, ^{
@@ -477,9 +486,12 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
         }
       }
 
-      if (RawPool != nullptr) {
-        [_device releaseCommandPool:std::unique_ptr<AcAdreno::AcCommandPoolEntry> (RawPool)];
+      for (auto &Entry : *SharedPools) {
+        if (Entry) {
+          [_device releaseCommandPool:std::move (Entry)];
+        }
       }
+      SharedPools->clear ();
 
       uint64_t         EndTime = mach_absolute_time ();
       dispatch_queue_t TargetQ = _customCompletionQueue;
@@ -534,12 +546,12 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
 // ============================================================================
 
 @implementation AcAdrenoMetalCommandBuffer {
-  AcAdrenoMetalDevice                          *_device;
-  std::unique_ptr<AcAdreno::AcCommandPoolEntry> _pool;
-  std::vector<AcAdreno::AcCommandOp>            _ops;
-  std::vector<AcAdreno::AcTrackedBuffer>        _trackedBuffers;
-  NSMutableArray                               *_retainedResources;
-  NSUInteger                                    _protectionOptions;
+  AcAdrenoMetalDevice                                       *_device;
+  std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>> _pools;
+  std::vector<AcAdreno::AcCommandOp>                         _ops;
+  std::vector<AcAdreno::AcTrackedBuffer>                     _trackedBuffers;
+  NSMutableArray                                            *_retainedResources;
+  NSUInteger                                                 _protectionOptions;
 }
 
 + (void)load
@@ -561,9 +573,14 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
 
 - (void)dealloc
 {
-  if (_pool && (_device != nil)) {
-    [_device releaseCommandPool:std::move (_pool)];
+  if (_device != nil) {
+    for (auto &Entry : _pools) {
+      if (Entry) {
+        [_device releaseCommandPool:std::move (Entry)];
+      }
+    }
   }
+  _pools.clear ();
 }
 
 - (id<MTLDevice>)device
@@ -578,10 +595,21 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
 
 - (AcAdreno::AcCommandPoolEntry *)ensureCommandPool
 {
-  if (!_pool) {
-    _pool = [_device acquireCommandPool];
+  constexpr uint64_t kMinHeadroom = 256u * 1024u;
+  if (!_pools.empty () && _pools.back ()) {
+    const auto &Cur = *_pools.back ();
+    uint64_t    Cap = Cur.Pool.GetBacking ().Size;
+    uint64_t    Use = Cur.Pool.GetUsedBytes ();
+    if ((Cap > Use) && ((Cap - Use) >= kMinHeadroom)) {
+      return _pools.back ().get ();
+    }
   }
-  return _pool.get ();
+  auto Fresh = [_device acquireCommandPool];
+  if (!Fresh) {
+    return !_pools.empty () ? _pools.back ().get () : nullptr;
+  }
+  _pools.push_back (std::move (Fresh));
+  return _pools.back ().get ();
 }
 
 - (bool)uploadTransientBytes:(const void *)bytes length:(NSUInteger)length outGpuIova:(uint64_t *)outGpuIova
@@ -595,7 +623,14 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   }
   AcAdreno::AcPoolSlice Slice;
   if (!Entry->Pool.Upload (bytes, static_cast<size_t> (length), 64u, &Slice)) {
-    return false;
+    auto Fresh = [_device acquireCommandPool];
+    if (!Fresh || !Fresh->Pool.Upload (bytes, static_cast<size_t> (length), 64u, &Slice)) {
+      if (Fresh) {
+        [_device releaseCommandPool:std::move (Fresh)];
+      }
+      return false;
+    }
+    _pools.push_back (std::move (Fresh));
   }
   *outGpuIova = Slice.GpuIova;
   return true;
@@ -638,9 +673,9 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
   return _trackedBuffers;
 }
 
-- (std::unique_ptr<AcAdreno::AcCommandPoolEntry>)detachCommandPool
+- (std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>)detachCommandPools
 {
-  return std::move (_pool);
+  return std::move (_pools);
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor

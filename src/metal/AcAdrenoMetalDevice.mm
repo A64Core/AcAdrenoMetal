@@ -63,7 +63,8 @@ Fnv1aHash (const void *Data, size_t Len, uint64_t Seed = 14695981039346656037ULL
   return H;
 }
 
-constexpr size_t kCommandPoolBytes = 2u * 1024u * 1024u; // 2 MiB per active command buffer
+constexpr size_t kCommandPoolBytes = 4u * 1024u * 1024u; // 4 MiB per active command pool chunk
+constexpr size_t kIsaSlabBytes     = 256u * 1024u;       // 256 KiB persistent GPU shader ISA slab
 
 } // namespace
 
@@ -649,6 +650,7 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   uint32_t                                                                  _pvtMemPerFiber[2];
   uint32_t                                                                  _pvtMemPerSp[2];
   std::vector<AcAdreno::AcGpuBuffer>                                        _retiredPvtMemBufs;
+  std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>                _isaSlabs;
   std::atomic<uint64_t>                                                     _encoderIdCounter;
   std::atomic<int64_t>                                                      _allocatedBytes;
   std::atomic<bool>                                                         _loggedFirstQueue;
@@ -746,6 +748,12 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
       }
     }
     _retiredPvtMemBufs.clear ();
+    for (auto &Slab : _isaSlabs) {
+      if (Slab && (Slab->Backing.Handle != 0u)) {
+        _kmd.FreeBuffer (Slab->Backing);
+      }
+    }
+    _isaSlabs.clear ();
   }
 
   {
@@ -1022,7 +1030,8 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
     return false;
   }
 
-  // Bind device-level shared private memory BO when shader spills registers (caller holds _compilerMutex).
+  // Upload ISA (+ appended constant_data) once into persistent GPU memory and bind pvtmem if needed.
+  [self uploadResidentIsaLocked:*Compiled];
   if (Compiled->PvtMemSize > 0u) {
     [self bindPvtMemLocked:*Compiled];
   }
@@ -1030,6 +1039,38 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
   _shaderCache[Key] = Compiled;
   *outShader        = std::move (Compiled);
   return true;
+}
+
+- (void)uploadResidentIsaLocked:(AcAdreno::AcCompiledShader &)shader
+{
+  if (shader.IsaDwords.empty ()) {
+    return;
+  }
+  size_t                Bytes = shader.IsaDwords.size () * sizeof (uint32_t);
+  AcAdreno::AcPoolSlice Slice;
+  for (auto &Slab : _isaSlabs) {
+    if (Slab && Slab->Pool.Upload (shader.IsaDwords.data (), Bytes, 128u, &Slice)) {
+      std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+      _kmd.FlushCache (Slab->Backing.Handle, Slice.Offset, Slice.Size, false);
+      shader.ResidentIsaIova = Slice.GpuIova;
+      return;
+    }
+  }
+  size_t SlabSize = std::max<size_t> (AcAdreno::kIsaSlabBytes, (Bytes + 4095u) & ~size_t (4095u));
+  auto   Slab     = std::make_unique<AcAdreno::AcCommandPoolEntry> ();
+  {
+    std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+    if (!_kmd.AllocBuffer (SlabSize, true, &Slab->Backing)) {
+      return;
+    }
+  }
+  Slab->Pool.Reset (Slab->Backing);
+  if (Slab->Pool.Upload (shader.IsaDwords.data (), Bytes, 128u, &Slice)) {
+    std::lock_guard<std::mutex> KmdLock (_kmdMutex);
+    _kmd.FlushCache (Slab->Backing.Handle, Slice.Offset, Slice.Size, false);
+    shader.ResidentIsaIova = Slice.GpuIova;
+  }
+  _isaSlabs.push_back (std::move (Slab));
 }
 
 - (void)bindPvtMemLocked:(AcAdreno::AcCompiledShader &)shader
@@ -1078,6 +1119,7 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
     auto        Empty = std::make_shared<AcAdreno::AcCompiledShader> ();
     std::string Err;
     if (_ir3Compiler->CompileEmptyFragmentShader (Empty.get (), &Err)) {
+      [self uploadResidentIsaLocked:*Empty];
       _emptyFragmentShader = std::move (Empty);
     } else {
       NSLog (@"AcAdrenoMetalDevice: CompileEmptyFragmentShader failed: %s", Err.c_str ());

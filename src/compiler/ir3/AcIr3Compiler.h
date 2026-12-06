@@ -43,7 +43,8 @@ struct AcCompiledShader {
 
   // Raw Adreno A6xx machine code (size is a multiple of 32 dwords / 128 bytes).
   std::vector<uint32_t> IsaDwords;
-  uint32_t              InstrLenUnits = 0; // In 128-byte units (SP_*_CTRL_REG0 / INSHWLEN)
+  uint64_t              ResidentIsaIova = 0ULL; // Persistent GPU IOVA when uploaded once per device
+  uint32_t              InstrLenUnits   = 0;    // In 128-byte units (SP_*_CTRL_REG0 / INSHWLEN)
 
   // Register file & constant file footprint.
   uint32_t FullRegCount     = 0;

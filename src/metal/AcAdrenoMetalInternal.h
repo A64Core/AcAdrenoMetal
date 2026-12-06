@@ -253,7 +253,7 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 
 - (const std::vector<AcAdreno::AcCommandOp> &)commandOps;
 - (const std::vector<AcAdreno::AcTrackedBuffer> &)trackedBuffers;
-- (std::unique_ptr<AcAdreno::AcCommandPoolEntry>)detachCommandPool;
+- (std::vector<std::unique_ptr<AcAdreno::AcCommandPoolEntry>>)detachCommandPools;
 
 @end
 

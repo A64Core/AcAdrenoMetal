@@ -1343,11 +1343,15 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
     return false;
   }
 
-  // 1. Upload compiled ISA (128-byte aligned).
-  AcPoolSlice IsaSlice;
-  if (!Pool.Upload (Shader.IsaDwords.data (), Shader.IsaDwords.size () * sizeof (uint32_t), 128u, &IsaSlice)) {
-    SetErr (OutError, "Pool OOM uploading compute ISA");
-    return false;
+  // 1. Use persistent resident shader ISA IOVA when available, else upload into command pool.
+  uint64_t IsaIova = Shader.ResidentIsaIova;
+  if (IsaIova == 0ULL) {
+    AcPoolSlice IsaSlice;
+    if (!Pool.Upload (Shader.IsaDwords.data (), Shader.IsaDwords.size () * sizeof (uint32_t), 128u, &IsaSlice)) {
+      SetErr (OutError, "Pool OOM uploading compute ISA");
+      return false;
+    }
+    IsaIova = IsaSlice.GpuIova;
   }
 
   // 2. Preamble: static baseline state, then enter RM6_COMPUTE.
@@ -1395,7 +1399,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
 
   Cs.EmitReg (REG_A6XX_SP_CS_INSTR_SIZE, Shader.InstrLenUnits);
   Cs.EmitReg (REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET, 0u);
-  Cs.EmitReg64 (REG_A6XX_SP_CS_BASE, IsaSlice.GpuIova);
+  Cs.EmitReg64 (REG_A6XX_SP_CS_BASE, IsaIova);
   EmitStagePvtMem (Cs, Pool, Shader, REG_A6XX_SP_CS_PVT_MEM_PARAM, REG_A6XX_SP_CS_PVT_MEM_BASE,
                    REG_A6XX_SP_CS_PVT_MEM_SIZE, REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET);
 
@@ -1414,7 +1418,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
 
   // 6. Preload compute shader instructions into SP cache.
   uint32_t PreloadUnits = std::min (Shader.InstrLenUnits, kA6xxInstrCacheUnits);
-  EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_CS_SHADER, 0u, PreloadUnits, IsaSlice.GpuIova);
+  EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_CS_SHADER, 0u, PreloadUnits, IsaIova);
 
   uint32_t Lx = (Desc.LocalSize[0] != 0u) ? Desc.LocalSize[0] : std::max<uint32_t> (Shader.WorkgroupSize[0], 1u);
   uint32_t Ly = (Desc.LocalSize[1] != 0u) ? Desc.LocalSize[1] : std::max<uint32_t> (Shader.WorkgroupSize[1], 1u);
@@ -1451,7 +1455,7 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   }
 
   // 8. Upload UBO0 buffer pointers, constant data UBO, immediates, textures, samplers, and CS UAV/IBO descriptors.
-  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, IsaSlice.GpuIova, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER,
+  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, IsaIova, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER,
                                  OutError)) {
     return false;
   }
@@ -1910,14 +1914,25 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     const AcCompiledShader &Vs    = *Draw.VertexShader;
     const bool              HasFs = (Draw.FragmentShader != nullptr) && !Draw.FragmentShader->IsaDwords.empty ();
 
-    // Upload VS (and optional FS) ISA (128-byte aligned).
-    AcPoolSlice VsSlice;
-    AcPoolSlice FsSlice;
-    if (!Pool.Upload (Vs.IsaDwords.data (), Vs.IsaDwords.size () * sizeof (uint32_t), 128u, &VsSlice) ||
-        (HasFs && !Pool.Upload (Draw.FragmentShader->IsaDwords.data (),
-                                Draw.FragmentShader->IsaDwords.size () * sizeof (uint32_t), 128u, &FsSlice))) {
-      SetErr (OutError, "Pool OOM uploading VS/FS ISA");
-      return false;
+    // Use persistent resident ISA IOVA when available; fall back to command pool upload otherwise.
+    uint64_t VsIova = Vs.ResidentIsaIova;
+    if (VsIova == 0ULL) {
+      AcPoolSlice VsSlice;
+      if (!Pool.Upload (Vs.IsaDwords.data (), Vs.IsaDwords.size () * sizeof (uint32_t), 128u, &VsSlice)) {
+        SetErr (OutError, "Pool OOM uploading VS ISA");
+        return false;
+      }
+      VsIova = VsSlice.GpuIova;
+    }
+    uint64_t FsIova = HasFs ? Draw.FragmentShader->ResidentIsaIova : 0ULL;
+    if (HasFs && (FsIova == 0ULL)) {
+      AcPoolSlice FsSlice;
+      if (!Pool.Upload (Draw.FragmentShader->IsaDwords.data (),
+                        Draw.FragmentShader->IsaDwords.size () * sizeof (uint32_t), 128u, &FsSlice)) {
+        SetErr (OutError, "Pool OOM uploading FS ISA");
+        return false;
+      }
+      FsIova = FsSlice.GpuIova;
     }
 
     // Per-draw dynamic viewport, scissor, and rasterizer cull/winding state.
@@ -2081,7 +2096,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                                          (Vs.MergedRegs ? A6XX_SP_VS_CNTL_0_MERGEDREGS : 0u));
     Cs.EmitReg (REG_A6XX_SP_VS_INSTR_SIZE, Vs.InstrLenUnits);
     Cs.EmitReg (REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
-    Cs.EmitReg64 (REG_A6XX_SP_VS_BASE, VsSlice.GpuIova);
+    Cs.EmitReg64 (REG_A6XX_SP_VS_BASE, VsIova);
     EmitStagePvtMem (Cs, Pool, Vs, REG_A6XX_SP_VS_PVT_MEM_PARAM, REG_A6XX_SP_VS_PVT_MEM_BASE,
                      REG_A6XX_SP_VS_PVT_MEM_SIZE, REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET);
 
@@ -2304,8 +2319,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
     // ---- Fragment Shader Program State ----
     EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_GEOM, ST6_SHADER, SB6_VS_SHADER, 0u,
-                            std::min (Vs.InstrLenUnits, kA6xxInstrCacheUnits), VsSlice.GpuIova);
-    if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, VsSlice.GpuIova, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
+                            std::min (Vs.InstrLenUnits, kA6xxInstrCacheUnits), VsIova);
+    if (!UploadStageUbo0AndConsts (Cs, Pool, Vs, VsIova, Draw.VsBuffers, CP_LOAD_STATE6_GEOM, SB6_VS_SHADER,
                                    OutError)) {
       return false;
     }
@@ -2344,7 +2359,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                     (Fs.MergedRegs ? A6XX_SP_PS_CNTL_0_MERGEDREGS : 0u));
       Cs.EmitReg (REG_A6XX_SP_PS_INSTR_SIZE, Fs.InstrLenUnits);
       Cs.EmitReg (REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
-      Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsSlice.GpuIova);
+      Cs.EmitReg64 (REG_A6XX_SP_PS_BASE, FsIova);
       EmitStagePvtMem (Cs, Pool, Fs, REG_A6XX_SP_PS_PVT_MEM_PARAM, REG_A6XX_SP_PS_PVT_MEM_BASE,
                        REG_A6XX_SP_PS_PVT_MEM_SIZE, REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET);
       Cs.EmitReg (REG_A6XX_SP_PS_WAVE_CNTL, A6XX_SP_PS_WAVE_CNTL_THREADSIZE (FsThrSz) |
@@ -2455,8 +2470,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
       // Preload FS shader, UBO0 constants, constant data UBO, immediates, and FS textures/samplers.
       EmitLoadState6Indirect (Cs, CP_LOAD_STATE6_FRAG, ST6_SHADER, SB6_FS_SHADER, 0u,
-                              std::min (Fs.InstrLenUnits, kA6xxInstrCacheUnits), FsSlice.GpuIova);
-      if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, FsSlice.GpuIova, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
+                              std::min (Fs.InstrLenUnits, kA6xxInstrCacheUnits), FsIova);
+      if (!UploadStageUbo0AndConsts (Cs, Pool, Fs, FsIova, Draw.FsBuffers, CP_LOAD_STATE6_FRAG, SB6_FS_SHADER,
                                      OutError)) {
         return false;
       }
