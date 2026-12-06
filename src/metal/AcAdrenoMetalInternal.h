@@ -185,10 +185,18 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 @property (readonly, nonatomic) AcAdreno::AcPixelFormat adrenoFormat;
 @property (readonly, nonatomic) AcAdreno::AcTextureType adrenoTextureType;
 @property (readonly, nonatomic) BOOL                    isSharedCoherent;
+@property (readonly, nonatomic) BOOL                    usesAlignedShadow;
+@property (readonly, nonatomic) uint32_t                hostKmdHandle;
+@property (readonly, nonatomic) uint8_t                *hostCpuPtr;
+@property (readonly, nonatomic) uint64_t                hostBackingSize;
+@property (readonly, nonatomic) uint32_t                hostBytesPerRow;
 
 - (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle;
 - (AcAdreno::AcMipLevelInfo)mipLevelInfo:(NSUInteger)level;
+- (uint32_t)hostPitchForLevel:(NSUInteger)level;
 - (uint64_t)byteOffsetForLevel:(NSUInteger)level slice:(NSUInteger)slice;
+- (void)appendSyncShadowToGpu:(AcAdrenoMetalCommandBuffer *)cmdBuf;
+- (void)appendSyncShadowFromGpu:(AcAdrenoMetalCommandBuffer *)cmdBuf;
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device

@@ -363,6 +363,9 @@
   AcAdrenoMetalDevice      *_device;
   AcAdreno::AcGpuBuffer     _ownedBuf;
   BOOL                      _ownsBuf;
+  AcAdreno::AcGpuBuffer     _alignedShadowBuf;
+  BOOL                      _hasAlignedShadow;
+  uint32_t                  _rawBytesPerRow;
   AcAdrenoMetalBuffer      *_backingBuffer;
   NSUInteger                _bufferOffset;
   AcAdrenoMetalTexture     *_parentTexture;
@@ -602,11 +605,26 @@
     _bytesPerRow = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
   }
   if ((_bytesPerRow & 63u) != 0u) {
-    char Detail[80];
-    std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu plane=%lu", _bytesPerRow,
-                   static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
-                   static_cast<unsigned long> (_pixelFormat), static_cast<unsigned long> (plane));
-    [_device logGapOnce:"tex.iosUnalignedPitch" detail:Detail];
+    uint32_t AlignedPitch = (_bytesPerRow + 63u) & ~63u;
+    uint32_t HAlloc       = (static_cast<uint32_t> (_height) + 3u) & ~3u;
+    size_t   ShadowBytes  = std::max<size_t> (static_cast<size_t> (AlignedPitch) * HAlloc, 64u);
+    bool     ShadowOk     = false;
+    {
+      std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+      ShadowOk = [_device kmd]->AllocBuffer (ShadowBytes, false, &_alignedShadowBuf);
+    }
+    if (ShadowOk) {
+      _hasAlignedShadow = YES;
+      _rawBytesPerRow   = _bytesPerRow;
+      _bytesPerRow      = AlignedPitch;
+      [_device accountAllocatedBytes:static_cast<int64_t> (_alignedShadowBuf.Size)];
+    } else {
+      char Detail[80];
+      std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu plane=%lu", _bytesPerRow,
+                     static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
+                     static_cast<unsigned long> (_pixelFormat), static_cast<unsigned long> (plane));
+      [_device logGapOnce:"tex.iosUnalignedPitch" detail:Detail];
+    }
   }
   _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   _mips[0].Offset = 0ULL;
@@ -637,10 +655,26 @@
   [self initCommonFromDescriptor:descriptor];
   _bytesPerRow = static_cast<uint32_t> (bytesPerRow);
   if ((_bytesPerRow & 63u) != 0u) {
-    char Detail[64];
-    std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu", _bytesPerRow, static_cast<unsigned long> (_width),
-                   static_cast<unsigned long> (_height), static_cast<unsigned long> (_pixelFormat));
-    [_device logGapOnce:"tex.bufUnalignedPitch" detail:Detail];
+    uint32_t AlignedPitch = (_bytesPerRow + 63u) & ~63u;
+    uint32_t HAlloc       = (static_cast<uint32_t> (_height) + 3u) & ~3u;
+    size_t   ShadowBytes  = std::max<size_t> (static_cast<size_t> (AlignedPitch) * HAlloc, 64u);
+    bool     ShadowOk     = false;
+    {
+      std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+      ShadowOk = [_device kmd]->AllocBuffer (ShadowBytes, false, &_alignedShadowBuf);
+    }
+    if (ShadowOk) {
+      _hasAlignedShadow = YES;
+      _rawBytesPerRow   = _bytesPerRow;
+      _bytesPerRow      = AlignedPitch;
+      [_device accountAllocatedBytes:static_cast<int64_t> (_alignedShadowBuf.Size)];
+    } else {
+      char Detail[64];
+      std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu", _bytesPerRow,
+                     static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
+                     static_cast<unsigned long> (_pixelFormat));
+      [_device logGapOnce:"tex.bufUnalignedPitch" detail:Detail];
+    }
   }
   _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   _mips[0].Offset = 0ULL;
@@ -717,6 +751,11 @@
 
 - (void)dealloc
 {
+  if (_hasAlignedShadow && (_device != nil) && (_alignedShadowBuf.Handle != 0u)) {
+    [_device accountAllocatedBytes:-static_cast<int64_t> (_alignedShadowBuf.Size)];
+    std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
+    [_device kmd]->FreeBuffer (_alignedShadowBuf);
+  }
   if (_ownsBuf && (_device != nil) && (_ownedBuf.Handle != 0u)) {
     if (_iosurface == nullptr) {
       [_device accountAllocatedBytes:-static_cast<int64_t> (_ownedBuf.Size)];
@@ -735,6 +774,9 @@
   if (_parentTexture != nil) {
     return _parentTexture.kmdHandle;
   }
+  if (_hasAlignedShadow) {
+    return _alignedShadowBuf.Handle;
+  }
   if (_backingBuffer != nil) {
     return _backingBuffer.kmdHandle;
   }
@@ -745,6 +787,9 @@
 {
   if (_parentTexture != nil) {
     return _parentTexture.gpuIova + [_parentTexture byteOffsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice];
+  }
+  if (_hasAlignedShadow) {
+    return _alignedShadowBuf.GpuIova;
   }
   if (_backingBuffer != nil) {
     return _backingBuffer.gpuIova + static_cast<uint64_t> (_bufferOffset);
@@ -761,6 +806,9 @@
     }
     return Base + [_parentTexture byteOffsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice];
   }
+  if (_hasAlignedShadow) {
+    return _alignedShadowBuf.CpuPtr;
+  }
   if (_backingBuffer != nil) {
     uint8_t *Base = _backingBuffer.gpuBuffer.CpuPtr;
     return (Base != nullptr) ? (Base + _bufferOffset) : nullptr;
@@ -773,10 +821,160 @@
   if (_parentTexture != nil) {
     return _parentTexture.backingSize;
   }
+  if (_hasAlignedShadow) {
+    return _alignedShadowBuf.Size;
+  }
   if (_backingBuffer != nil) {
     return _backingBuffer.gpuBuffer.Size;
   }
   return _ownedBuf.Size;
+}
+
+- (BOOL)usesAlignedShadow
+{
+  return (_parentTexture != nil) ? _parentTexture.usesAlignedShadow : _hasAlignedShadow;
+}
+
+- (uint32_t)hostKmdHandle
+{
+  if (_parentTexture != nil) {
+    return _parentTexture.hostKmdHandle;
+  }
+  if (_backingBuffer != nil) {
+    return _backingBuffer.kmdHandle;
+  }
+  return _ownedBuf.Handle;
+}
+
+- (uint8_t *)hostCpuPtr
+{
+  if (_parentTexture != nil) {
+    uint8_t *Base = _parentTexture.hostCpuPtr;
+    if (Base == nullptr) {
+      return nullptr;
+    }
+    return _parentTexture.usesAlignedShadow
+             ? Base
+             : (Base + [_parentTexture byteOffsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice]);
+  }
+  if (_backingBuffer != nil) {
+    uint8_t *Base = _backingBuffer.gpuBuffer.CpuPtr;
+    return (Base != nullptr) ? (Base + _bufferOffset) : nullptr;
+  }
+  return (_ownedBuf.CpuPtr != nullptr) ? (_ownedBuf.CpuPtr + _iosurfacePlaneOffset) : nullptr;
+}
+
+- (uint64_t)hostBackingSize
+{
+  if (_parentTexture != nil) {
+    return _parentTexture.hostBackingSize;
+  }
+  if (_backingBuffer != nil) {
+    return _backingBuffer.gpuBuffer.Size;
+  }
+  return _ownedBuf.Size;
+}
+
+- (uint32_t)hostBytesPerRow
+{
+  if (_parentTexture != nil) {
+    return _parentTexture.usesAlignedShadow ? _parentTexture.hostBytesPerRow : _bytesPerRow;
+  }
+  return _hasAlignedShadow ? _rawBytesPerRow : _bytesPerRow;
+}
+
+- (uint32_t)hostPitchForLevel:(NSUInteger)level
+{
+  if (self.usesAlignedShadow) {
+    return self.hostBytesPerRow;
+  }
+  return [self mipLevelInfo:level].Pitch;
+}
+
+- (void)appendSyncShadowToGpu:(AcAdrenoMetalCommandBuffer *)cmdBuf
+{
+  if (cmdBuf == nil) {
+    return;
+  }
+  if (_parentTexture != nil) {
+    [_parentTexture appendSyncShadowToGpu:cmdBuf];
+    return;
+  }
+  if (!_hasAlignedShadow || (_alignedShadowBuf.CpuPtr == nullptr)) {
+    return;
+  }
+  uint32_t Bpp   = std::max<uint32_t> (AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat), 1u);
+  uint32_t CopyW = std::min<uint32_t> (static_cast<uint32_t> (_width), _rawBytesPerRow / Bpp);
+  uint32_t CopyH = static_cast<uint32_t> (_height);
+  if ((CopyW == 0u) || (CopyH == 0u)) {
+    return;
+  }
+  AcAdreno::AcCommandOp Op;
+  Op.Kind = AcAdreno::AcCommandOpKind::HostCopyTexture;
+  if (_iosurface != nullptr) {
+    Op.SrcSurface = _iosurface;
+    Op.SrcPlane   = static_cast<uint32_t> (_iosurfacePlane);
+  } else if (_backingBuffer != nil) {
+    Op.SrcHandle = _backingBuffer.isSharedCoherent ? _backingBuffer.kmdHandle : 0u;
+    Op.SrcCpuPtr = _backingBuffer.gpuBuffer.CpuPtr;
+    Op.SrcSize   = _backingBuffer.gpuBuffer.Size;
+    Op.SrcOffset = static_cast<uint64_t> (_bufferOffset);
+  } else {
+    return;
+  }
+  Op.SrcRowBytes = _rawBytesPerRow;
+  Op.DstHandle   = _alignedShadowBuf.Handle;
+  Op.DstCpuPtr   = _alignedShadowBuf.CpuPtr;
+  Op.DstSize     = _alignedShadowBuf.Size;
+  Op.DstOffset   = 0ULL;
+  Op.DstRowBytes = _bytesPerRow;
+  Op.CopyWidth   = CopyW;
+  Op.CopyHeight  = CopyH;
+  Op.Bpp         = Bpp;
+  [cmdBuf appendCommandOp:Op];
+}
+
+- (void)appendSyncShadowFromGpu:(AcAdrenoMetalCommandBuffer *)cmdBuf
+{
+  if (cmdBuf == nil) {
+    return;
+  }
+  if (_parentTexture != nil) {
+    [_parentTexture appendSyncShadowFromGpu:cmdBuf];
+    return;
+  }
+  if (!_hasAlignedShadow || (_alignedShadowBuf.CpuPtr == nullptr)) {
+    return;
+  }
+  uint32_t Bpp   = std::max<uint32_t> (AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat), 1u);
+  uint32_t CopyW = std::min<uint32_t> (static_cast<uint32_t> (_width), _rawBytesPerRow / Bpp);
+  uint32_t CopyH = static_cast<uint32_t> (_height);
+  if ((CopyW == 0u) || (CopyH == 0u)) {
+    return;
+  }
+  AcAdreno::AcCommandOp Op;
+  Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTexture;
+  Op.SrcHandle   = _alignedShadowBuf.Handle;
+  Op.SrcCpuPtr   = _alignedShadowBuf.CpuPtr;
+  Op.SrcSize     = _alignedShadowBuf.Size;
+  Op.SrcOffset   = 0ULL;
+  Op.SrcRowBytes = _bytesPerRow;
+  if (_iosurface != nullptr) {
+    Op.DstSurface = _iosurface;
+    Op.DstPlane   = static_cast<uint32_t> (_iosurfacePlane);
+  } else if (_backingBuffer != nil) {
+    Op.DstHandle = _backingBuffer.isSharedCoherent ? _backingBuffer.kmdHandle : 0u;
+    Op.DstCpuPtr = _backingBuffer.gpuBuffer.CpuPtr;
+    Op.DstSize   = _backingBuffer.gpuBuffer.Size;
+    Op.DstOffset = static_cast<uint64_t> (_bufferOffset);
+  } else {
+    return;
+  }
+  Op.DstRowBytes = _rawBytesPerRow;
+  Op.CopyWidth   = CopyW;
+  Op.CopyHeight  = CopyH;
+  Op.Bpp         = Bpp;
+  [cmdBuf appendCommandOp:Op];
 }
 
 - (uint32_t)bytesPerRow
@@ -856,6 +1054,9 @@
 {
   if (_parentTexture != nil) {
     return _parentTexture.isSharedCoherent;
+  }
+  if (_hasAlignedShadow) {
+    return YES;
   }
   if (_backingBuffer != nil) {
     return _backingBuffer.isSharedCoherent;
@@ -960,7 +1161,7 @@
 
 - (NSUInteger)bufferBytesPerRow
 {
-  return _bytesPerRow;
+  return self.hostBytesPerRow;
 }
 
 - (IOSurfaceRef)iosurface
@@ -1051,6 +1252,7 @@
   }
 
   AcAdreno::AcMipLevelInfo Mi        = [self mipLevelInfo:level];
+  uint32_t                 DstPitch  = [self hostPitchForLevel:level];
   uint32_t                 Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
   size_t                   RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
   size_t                   SrcStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
@@ -1065,20 +1267,20 @@
                                         ? IOSurfaceGetBaseAddressOfPlane (Surf, self.iosurfacePlane)
                                         : IOSurfaceGetBaseAddress (Surf));
   } else {
-    DstBase = self.cpuPtr;
+    DstBase = self.hostCpuPtr;
   }
 
   if (DstBase != nullptr) {
     const auto *Src    = static_cast<const uint8_t *> (pixelBytes);
     size_t SrcImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (SrcStride * region.size.height);
     NSUInteger DepthCount = std::max<NSUInteger> (region.size.depth, 1u);
-    uint64_t   BaseOff    = [self byteOffsetForLevel:level slice:slice];
+    uint64_t   BaseOff    = self.usesAlignedShadow ? 0ULL : [self byteOffsetForLevel:level slice:slice];
     uint64_t   ZStride    = (_textureType == MTLTextureType3D) ? Mi.Size0 : _bytesPerImage;
     for (NSUInteger z = 0; z < DepthCount; ++z) {
       size_t DstZOff = static_cast<size_t> (BaseOff + static_cast<uint64_t> (region.origin.z + z) * ZStride);
       for (NSUInteger y = 0; y < region.size.height; ++y) {
         size_t DstOff =
-          DstZOff + static_cast<size_t> (region.origin.y + y) * Mi.Pitch + static_cast<size_t> (region.origin.x) * Bpp;
+          DstZOff + static_cast<size_t> (region.origin.y + y) * DstPitch + static_cast<size_t> (region.origin.x) * Bpp;
         std::memcpy (DstBase + DstOff, Src + z * SrcImgBytes + y * SrcStride, RowBytes);
       }
     }
@@ -1087,9 +1289,10 @@
   if (Locked) {
     IOSurfaceUnlock (Surf, 0, nullptr);
   }
-  if (self.isSharedCoherent && (self.kmdHandle != 0u)) {
+  uint32_t FlushHandle = self.hostKmdHandle;
+  if (self.isSharedCoherent && (FlushHandle != 0u)) {
     std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
-    [_device kmd]->FlushCache (self.kmdHandle, 0u, self.backingSize, false);
+    [_device kmd]->FlushCache (FlushHandle, 0u, self.hostBackingSize, false);
   }
 }
 
@@ -1112,12 +1315,14 @@
     return;
   }
 
-  if (self.isSharedCoherent && (self.kmdHandle != 0u)) {
+  uint32_t FlushHandle = self.hostKmdHandle;
+  if (!self.usesAlignedShadow && self.isSharedCoherent && (FlushHandle != 0u)) {
     std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
-    [_device kmd]->FlushCache (self.kmdHandle, 0u, self.backingSize, true);
+    [_device kmd]->FlushCache (FlushHandle, 0u, self.hostBackingSize, true);
   }
 
   AcAdreno::AcMipLevelInfo Mi        = [self mipLevelInfo:level];
+  uint32_t                 SrcPitch  = [self hostPitchForLevel:level];
   uint32_t                 Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
   size_t                   RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
   size_t                   DstStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
@@ -1132,20 +1337,20 @@
                                               ? IOSurfaceGetBaseAddressOfPlane (Surf, self.iosurfacePlane)
                                               : IOSurfaceGetBaseAddress (Surf));
   } else {
-    SrcBase = self.cpuPtr;
+    SrcBase = self.hostCpuPtr;
   }
 
   if (SrcBase != nullptr) {
     auto  *Dst         = static_cast<uint8_t *> (pixelBytes);
     size_t DstImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (DstStride * region.size.height);
     NSUInteger DepthCount = std::max<NSUInteger> (region.size.depth, 1u);
-    uint64_t   BaseOff    = [self byteOffsetForLevel:level slice:slice];
+    uint64_t   BaseOff    = self.usesAlignedShadow ? 0ULL : [self byteOffsetForLevel:level slice:slice];
     uint64_t   ZStride    = (_textureType == MTLTextureType3D) ? Mi.Size0 : _bytesPerImage;
     for (NSUInteger z = 0; z < DepthCount; ++z) {
       size_t SrcZOff = static_cast<size_t> (BaseOff + static_cast<uint64_t> (region.origin.z + z) * ZStride);
       for (NSUInteger y = 0; y < region.size.height; ++y) {
         size_t SrcOff =
-          SrcZOff + static_cast<size_t> (region.origin.y + y) * Mi.Pitch + static_cast<size_t> (region.origin.x) * Bpp;
+          SrcZOff + static_cast<size_t> (region.origin.y + y) * SrcPitch + static_cast<size_t> (region.origin.x) * Bpp;
         std::memcpy (Dst + z * DstImgBytes + y * DstStride, SrcBase + SrcOff, RowBytes);
       }
     }

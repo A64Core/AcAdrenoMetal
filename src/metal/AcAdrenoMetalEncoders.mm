@@ -135,13 +135,14 @@ MtlCullToAc (MTLCullMode Mode)
 // ============================================================================
 
 @implementation AcAdrenoMetalComputeCommandEncoder {
-  AcAdrenoMetalCommandBuffer                 *_cmdBuf;
-  uint64_t                                    _uniqueID;
-  AcAdrenoMetalComputePipelineState          *_pipeline;
-  std::array<BoundBufferSlot, kMaxBindSlots>  _buffers;
-  std::array<BoundTextureSlot, kMaxBindSlots> _textures;
-  std::array<BoundSamplerSlot, kMaxBindSlots> _samplers;
-  std::array<uint32_t, kMaxBindSlots>         _threadgroupMemBytes;
+  AcAdrenoMetalCommandBuffer                       *_cmdBuf;
+  uint64_t                                          _uniqueID;
+  AcAdrenoMetalComputePipelineState                *_pipeline;
+  std::array<BoundBufferSlot, kMaxBindSlots>        _buffers;
+  std::array<BoundTextureSlot, kMaxBindSlots>       _textures;
+  std::array<AcAdrenoMetalTexture *, kMaxBindSlots> _texObjs;
+  std::array<BoundSamplerSlot, kMaxBindSlots>       _samplers;
+  std::array<uint32_t, kMaxBindSlots>               _threadgroupMemBytes;
 }
 
 + (void)load
@@ -270,6 +271,7 @@ MtlCullToAc (MTLCullMode Mode)
   }
   if (texture == nil) {
     _textures[index] = {};
+    _texObjs[index]  = nil;
     return;
   }
   AcAdrenoMetalTexture *Tex = static_cast<AcAdrenoMetalTexture *> (texture);
@@ -278,6 +280,7 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
   }
   _textures[index] = MakeBoundTextureSlot (Tex);
+  _texObjs[index]  = Tex;
 }
 
 - (void)setTextures:(const id<MTLTexture> __unsafe_unretained *)textures withRange:(NSRange)range
@@ -400,11 +403,26 @@ MtlCullToAc (MTLCullMode Mode)
     return;
   }
 
+  for (uint32_t i = 0; i < kMaxBindSlots; ++i) {
+    if (_textures[i].Valid && (_texObjs[i] != nil) && _texObjs[i].usesAlignedShadow) {
+      [_texObjs[i] appendSyncShadowToGpu:_cmdBuf];
+    }
+  }
+
   AcAdreno::AcCommandOp Op;
   Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
   Op.IbIova   = Ib.GpuIova;
   Op.IbDwords = Pm4.Count ();
   [_cmdBuf appendCommandOp:Op];
+
+  for (uint32_t i = 0; i < kMaxBindSlots; ++i) {
+    if (_textures[i].Valid && (_texObjs[i] != nil) && _texObjs[i].usesAlignedShadow) {
+      MTLTextureUsage U = _texObjs[i].usage;
+      if ((U == MTLTextureUsageUnknown) || ((U & MTLTextureUsageShaderWrite) != 0u)) {
+        [_texObjs[i] appendSyncShadowFromGpu:_cmdBuf];
+      }
+    }
+  }
 }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
@@ -546,6 +564,8 @@ MtlCullToAc (MTLCullMode Mode)
   uint8_t                                     _stencilRefBack;
   BOOL                                        _pendingBarrier;
   std::vector<PendingResolveCopy>             _resolves;
+  std::vector<AcAdrenoMetalTexture *>         _shadowSyncIn;
+  std::vector<AcAdrenoMetalTexture *>         _shadowSyncOut;
 }
 
 + (void)load
@@ -575,6 +595,18 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf retainResource:Tex];
     if (Tex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
+    }
+    if (Tex.usesAlignedShadow) {
+      if (Att.loadAction == MTLLoadActionLoad) {
+        if (std::find (_shadowSyncIn.begin (), _shadowSyncIn.end (), Tex) == _shadowSyncIn.end ()) {
+          _shadowSyncIn.push_back (Tex);
+        }
+      }
+      if (Att.storeAction != MTLStoreActionDontCare) {
+        if (std::find (_shadowSyncOut.begin (), _shadowSyncOut.end (), Tex) == _shadowSyncOut.end ()) {
+          _shadowSyncOut.push_back (Tex);
+        }
+      }
     }
     _hasAttachment = YES;
     if ((Att.resolveTexture != nil) && ((Att.storeAction == MTLStoreActionMultisampleResolve) ||
@@ -639,6 +671,18 @@ MtlCullToAc (MTLCullMode Mode)
     if (DTex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:DTex.kmdHandle size:DTex.backingSize modified:YES];
     }
+    if (DTex.usesAlignedShadow) {
+      if (DepthAtt.loadAction == MTLLoadActionLoad) {
+        if (std::find (_shadowSyncIn.begin (), _shadowSyncIn.end (), DTex) == _shadowSyncIn.end ()) {
+          _shadowSyncIn.push_back (DTex);
+        }
+      }
+      if (DepthAtt.storeAction != MTLStoreActionDontCare) {
+        if (std::find (_shadowSyncOut.begin (), _shadowSyncOut.end (), DTex) == _shadowSyncOut.end ()) {
+          _shadowSyncOut.push_back (DTex);
+        }
+      }
+    }
     _hasAttachment               = YES;
     AcAdreno::AcMipLevelInfo DMi = [DTex mipLevelInfo:DepthAtt.level];
     uint64_t DepthOff          = [DTex byteOffsetForLevel:DepthAtt.level slice:(DepthAtt.slice + DepthAtt.depthPlane)];
@@ -659,6 +703,18 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf retainResource:STex];
     if (STex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:STex.kmdHandle size:STex.backingSize modified:YES];
+    }
+    if (STex.usesAlignedShadow) {
+      if (StencilAtt.loadAction == MTLLoadActionLoad) {
+        if (std::find (_shadowSyncIn.begin (), _shadowSyncIn.end (), STex) == _shadowSyncIn.end ()) {
+          _shadowSyncIn.push_back (STex);
+        }
+      }
+      if (StencilAtt.storeAction != MTLStoreActionDontCare) {
+        if (std::find (_shadowSyncOut.begin (), _shadowSyncOut.end (), STex) == _shadowSyncOut.end ()) {
+          _shadowSyncOut.push_back (STex);
+        }
+      }
     }
     _hasAttachment               = YES;
     _passDesc.ClearStencil       = (StencilAtt.loadAction == MTLLoadActionClear);
@@ -910,6 +966,11 @@ MtlCullToAc (MTLCullMode Mode)
   if (Tex.isSharedCoherent) {
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:NO];
   }
+  if (Tex.usesAlignedShadow) {
+    if (std::find (_shadowSyncIn.begin (), _shadowSyncIn.end (), Tex) == _shadowSyncIn.end ()) {
+      _shadowSyncIn.push_back (Tex);
+    }
+  }
   _vsTextures[index] = MakeBoundTextureSlot (Tex);
 }
 
@@ -1025,6 +1086,11 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf retainResource:Tex];
   if (Tex.isSharedCoherent) {
     [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:NO];
+  }
+  if (Tex.usesAlignedShadow) {
+    if (std::find (_shadowSyncIn.begin (), _shadowSyncIn.end (), Tex) == _shadowSyncIn.end ()) {
+      _shadowSyncIn.push_back (Tex);
+    }
   }
   _fsTextures[index] = MakeBoundTextureSlot (Tex);
 }
@@ -1385,6 +1451,9 @@ MtlCullToAc (MTLCullMode Mode)
     }
   }
   if (_hasAttachment && (AnyClear || !_passDesc.Draws.empty ())) {
+    for (AcAdrenoMetalTexture *Tex : _shadowSyncIn) {
+      [Tex appendSyncShadowToGpu:_cmdBuf];
+    }
     AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
     if (PoolEntry != nullptr) {
       _passDesc.ScratchTsIova = PoolEntry->ScratchTs.GpuIova;
@@ -1403,6 +1472,9 @@ MtlCullToAc (MTLCullMode Mode)
         NSLog (@"AcAdrenoMetalRenderCommandEncoder: EmitSysmemRenderPass failed: %s", Err.c_str ());
         [_cmdBuf.adrenoDevice logGapOnce:"render.emitFail" detail:Err.c_str ()];
       }
+    }
+    for (AcAdrenoMetalTexture *Tex : _shadowSyncOut) {
+      [Tex appendSyncShadowFromGpu:_cmdBuf];
     }
   }
   for (const auto &Rc : _resolves) {
@@ -1448,6 +1520,9 @@ MtlCullToAc (MTLCullMode Mode)
             Op.IbIova   = Ib.GpuIova;
             Op.IbDwords = Pm4.Count ();
             [_cmdBuf appendCommandOp:Op];
+            if (Rc.Dst.usesAlignedShadow) {
+              [Rc.Dst appendSyncShadowFromGpu:_cmdBuf];
+            }
             continue;
           }
         }
@@ -1455,18 +1530,18 @@ MtlCullToAc (MTLCullMode Mode)
     }
     AcAdreno::AcCommandOp Op;
     Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTexture;
-    Op.SrcHandle   = Rc.Src.kmdHandle;
-    Op.SrcCpuPtr   = Rc.Src.cpuPtr;
-    Op.SrcSize     = Rc.Src.backingSize;
-    Op.SrcOffset   = SrcOff;
-    Op.SrcRowBytes = SMi.Pitch;
+    Op.SrcHandle   = Rc.Src.usesAlignedShadow ? 0u : Rc.Src.hostKmdHandle;
+    Op.SrcCpuPtr   = Rc.Src.hostCpuPtr;
+    Op.SrcSize     = Rc.Src.hostBackingSize;
+    Op.SrcOffset   = Rc.Src.usesAlignedShadow ? 0ULL : SrcOff;
+    Op.SrcRowBytes = [Rc.Src hostPitchForLevel:Rc.SrcLevel];
     Op.SrcSurface  = Rc.Src.iosurface;
     Op.SrcPlane    = static_cast<uint32_t> (Rc.Src.iosurfacePlane);
-    Op.DstHandle   = Rc.Dst.kmdHandle;
-    Op.DstCpuPtr   = Rc.Dst.cpuPtr;
-    Op.DstSize     = Rc.Dst.backingSize;
-    Op.DstOffset   = DstOff;
-    Op.DstRowBytes = DMi.Pitch;
+    Op.DstHandle   = Rc.Dst.usesAlignedShadow ? 0u : Rc.Dst.hostKmdHandle;
+    Op.DstCpuPtr   = Rc.Dst.hostCpuPtr;
+    Op.DstSize     = Rc.Dst.hostBackingSize;
+    Op.DstOffset   = Rc.Dst.usesAlignedShadow ? 0ULL : DstOff;
+    Op.DstRowBytes = [Rc.Dst hostPitchForLevel:Rc.DstLevel];
     Op.DstSurface  = Rc.Dst.iosurface;
     Op.DstPlane    = static_cast<uint32_t> (Rc.Dst.iosurfacePlane);
     Op.CopyWidth   = CopyW;
@@ -1668,11 +1743,17 @@ MtlCullToAc (MTLCullMode Mode)
       if (AcAdreno::EmitA2dTextureCopy (Pm4, Desc, &Err)) {
         AcAdreno::AcPoolSlice Ib;
         if (Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
+          if (Src.usesAlignedShadow) {
+            [Src appendSyncShadowToGpu:_cmdBuf];
+          }
           AcAdreno::AcCommandOp Op;
           Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
           Op.IbIova   = Ib.GpuIova;
           Op.IbDwords = Pm4.Count ();
           [_cmdBuf appendCommandOp:Op];
+          if (Dst.usesAlignedShadow) {
+            [Dst appendSyncShadowFromGpu:_cmdBuf];
+          }
           return;
         }
       }
@@ -1685,25 +1766,29 @@ MtlCullToAc (MTLCullMode Mode)
                    static_cast<unsigned long> (Dst.pixelFormat));
     [_cmdBuf.adrenoDevice logGapOnce:"blit.hostFormatMismatch" detail:Detail];
   }
-  uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  uint32_t Bpp         = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  uint32_t SrcHostRow  = [Src hostPitchForLevel:sourceLevel];
+  uint32_t DstHostRow  = [Dst hostPitchForLevel:destinationLevel];
+  uint64_t SrcHostBase = Src.usesAlignedShadow ? 0ULL : SrcSliceOff;
+  uint64_t DstHostBase = Dst.usesAlignedShadow ? 0ULL : DstSliceOff;
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;
     Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTexture;
-    Op.SrcHandle   = Src.kmdHandle;
-    Op.SrcCpuPtr   = Src.cpuPtr;
-    Op.SrcSize     = Src.backingSize;
-    Op.SrcOffset   = SrcSliceOff + static_cast<uint64_t> (z) * SrcZStride +
-                     static_cast<uint64_t> (sourceOrigin.y) * SMi.Pitch + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-    Op.SrcRowBytes = SMi.Pitch;
+    Op.SrcHandle   = Src.usesAlignedShadow ? ((Src.iosurface != nullptr) ? 0u : Src.hostKmdHandle) : Src.hostKmdHandle;
+    Op.SrcCpuPtr   = Src.hostCpuPtr;
+    Op.SrcSize     = Src.hostBackingSize;
+    Op.SrcOffset   = SrcHostBase + static_cast<uint64_t> (z) * SrcZStride +
+                     static_cast<uint64_t> (sourceOrigin.y) * SrcHostRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = SrcHostRow;
     Op.SrcSurface  = Src.iosurface;
     Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
-    Op.DstHandle   = Dst.kmdHandle;
-    Op.DstCpuPtr   = Dst.cpuPtr;
-    Op.DstSize     = Dst.backingSize;
-    Op.DstOffset   = DstSliceOff + static_cast<uint64_t> (z) * DstZStride +
-                     static_cast<uint64_t> (destinationOrigin.y) * DMi.Pitch +
+    Op.DstHandle   = Dst.usesAlignedShadow ? ((Dst.iosurface != nullptr) ? 0u : Dst.hostKmdHandle) : Dst.hostKmdHandle;
+    Op.DstCpuPtr   = Dst.hostCpuPtr;
+    Op.DstSize     = Dst.hostBackingSize;
+    Op.DstOffset   = DstHostBase + static_cast<uint64_t> (z) * DstZStride +
+                     static_cast<uint64_t> (destinationOrigin.y) * DstHostRow +
                      static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-    Op.DstRowBytes = DMi.Pitch;
+    Op.DstRowBytes = DstHostRow;
     Op.DstSurface  = Dst.iosurface;
     Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
     Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
@@ -1799,6 +1884,8 @@ MtlCullToAc (MTLCullMode Mode)
   uint64_t DstBaseOff = [Dst byteOffsetForLevel:destinationLevel slice:(destinationSlice + destinationOrigin.z)];
   uint64_t DstZStride = (Dst.textureType == MTLTextureType3D) ? DMi.Size0 : Dst.bytesPerImage;
 
+  uint32_t DstHostRow  = [Dst hostPitchForLevel:destinationLevel];
+  uint64_t DstHostBase = Dst.usesAlignedShadow ? 0ULL : DstBaseOff;
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;
     Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyBufferToTexture;
@@ -1807,13 +1894,13 @@ MtlCullToAc (MTLCullMode Mode)
     Op.SrcSize     = Src.gpuBuffer.Size;
     Op.SrcOffset   = static_cast<uint64_t> (sourceOffset) + static_cast<uint64_t> (z) * SrcImg;
     Op.SrcRowBytes = SrcRow;
-    Op.DstHandle   = Dst.kmdHandle;
-    Op.DstCpuPtr   = Dst.cpuPtr;
-    Op.DstSize     = Dst.backingSize;
-    Op.DstOffset   = DstBaseOff + static_cast<uint64_t> (z) * DstZStride +
-                     static_cast<uint64_t> (destinationOrigin.y) * DMi.Pitch +
+    Op.DstHandle   = Dst.usesAlignedShadow ? ((Dst.iosurface != nullptr) ? 0u : Dst.hostKmdHandle) : Dst.hostKmdHandle;
+    Op.DstCpuPtr   = Dst.hostCpuPtr;
+    Op.DstSize     = Dst.hostBackingSize;
+    Op.DstOffset   = DstHostBase + static_cast<uint64_t> (z) * DstZStride +
+                     static_cast<uint64_t> (destinationOrigin.y) * DstHostRow +
                      static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-    Op.DstRowBytes = DMi.Pitch;
+    Op.DstRowBytes = DstHostRow;
     Op.DstSurface  = Dst.iosurface;
     Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
     Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
@@ -1885,15 +1972,17 @@ MtlCullToAc (MTLCullMode Mode)
   uint64_t   SrcBaseOff = [Src byteOffsetForLevel:sourceLevel slice:(sourceSlice + sourceOrigin.z)];
   uint64_t   SrcZStride = (Src.textureType == MTLTextureType3D) ? SMi.Size0 : Src.bytesPerImage;
 
+  uint32_t SrcHostRow  = [Src hostPitchForLevel:sourceLevel];
+  uint64_t SrcHostBase = Src.usesAlignedShadow ? 0ULL : SrcBaseOff;
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;
     Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTextureToBuffer;
-    Op.SrcHandle   = Src.kmdHandle;
-    Op.SrcCpuPtr   = Src.cpuPtr;
-    Op.SrcSize     = Src.backingSize;
-    Op.SrcOffset   = SrcBaseOff + static_cast<uint64_t> (z) * SrcZStride +
-                     static_cast<uint64_t> (sourceOrigin.y) * SMi.Pitch + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-    Op.SrcRowBytes = SMi.Pitch;
+    Op.SrcHandle   = Src.usesAlignedShadow ? ((Src.iosurface != nullptr) ? 0u : Src.hostKmdHandle) : Src.hostKmdHandle;
+    Op.SrcCpuPtr   = Src.hostCpuPtr;
+    Op.SrcSize     = Src.hostBackingSize;
+    Op.SrcOffset   = SrcHostBase + static_cast<uint64_t> (z) * SrcZStride +
+                     static_cast<uint64_t> (sourceOrigin.y) * SrcHostRow + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = SrcHostRow;
     Op.SrcSurface  = Src.iosurface;
     Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
     Op.DstHandle   = Dst.kmdHandle;
