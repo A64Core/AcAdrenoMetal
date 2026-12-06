@@ -1275,26 +1275,33 @@ EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
     Depth   = std::max<uint32_t> (Tex.ArrayLength, 6u);
   }
 
-  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle, 1 mip level.
+  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle, mip levels.
+  uint32_t MipLvls = std::min<uint32_t> (std::max<uint32_t> (Tex.MipLevels, 1u) - 1u, 15u);
   Out[0] = A6XX_TEX_MEMOBJ_0_FMT (ToA6xxTexFormat (Tex.Format)) | A6XX_TEX_MEMOBJ_0_TILE_MODE (TILE6_LINEAR) |
            A6XX_TEX_MEMOBJ_0_SWAP (ToA6xxSwap (Tex.Format)) | A6XX_TEX_MEMOBJ_0_SWIZ_X (SwizX) |
            A6XX_TEX_MEMOBJ_0_SWIZ_Y (SwizY) | A6XX_TEX_MEMOBJ_0_SWIZ_Z (SwizZ) | A6XX_TEX_MEMOBJ_0_SWIZ_W (SwizW) |
-           A6XX_TEX_MEMOBJ_0_MIPLVLS (0u) | (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
+           A6XX_TEX_MEMOBJ_0_MIPLVLS (MipLvls) | (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
 
   // A6XX_TEX_MEMOBJ_1: width, height.
   Out[1] = A6XX_TEX_MEMOBJ_1_WIDTH (std::max<uint32_t> (Tex.Width, 1u)) |
            A6XX_TEX_MEMOBJ_1_HEIGHT (std::max<uint32_t> (Tex.Height, 1u));
 
-  // A6XX_TEX_MEMOBJ_2: pitch (in bytes via helper macro), texture type.
-  Out[2] = A6XX_TEX_MEMOBJ_2_PITCH (Pitch) | A6XX_TEX_MEMOBJ_2_TYPE (TexType);
+  // A6XX_TEX_MEMOBJ_2: pitch alignment shift (>= 6 -> 64B), pitch (in bytes), texture type.
+  uint32_t PitchAlignVal = (Tex.PitchAlignShift > 6u) ? std::min<uint32_t> (Tex.PitchAlignShift - 6u, 15u) : 0u;
+  Out[2] =
+    A6XX_TEX_MEMOBJ_2_PITCHALIGN (PitchAlignVal) | A6XX_TEX_MEMOBJ_2_PITCH (Pitch) | A6XX_TEX_MEMOBJ_2_TYPE (TexType);
 
-  // A6XX_TEX_MEMOBJ_3: 4096-byte aligned array/slice pitch for 3D / 2DArray / Cube.
+  // A6XX_TEX_MEMOBJ_3: 4096-byte aligned array/slice pitch for 3D / 2DArray / Cube + 3D min layer size.
   uint32_t SlicePitch = 0u;
-  if (Depth > 1u) {
+  if ((Depth > 1u) || (Tex.Type == AcTextureType::Tex3D)) {
     uint32_t RawSlice = (Tex.BytesPerImage != 0u) ? Tex.BytesPerImage : (Pitch * std::max<uint32_t> (Tex.Height, 1u));
     SlicePitch        = (RawSlice + 4095u) & ~4095u;
   }
   Out[3] = A6XX_TEX_MEMOBJ_3_ARRAY_PITCH (SlicePitch);
+  if (Tex.Type == AcTextureType::Tex3D) {
+    uint32_t MinLayerSz = (Tex.Min3dLayerSize != 0u) ? Tex.Min3dLayerSize : SlicePitch;
+    Out[3] |= A6XX_TEX_MEMOBJ_3_MIN_LAYERSZ (MinLayerSz);
+  }
 
   // A6XX_TEX_MEMOBJ_4 / 5: 64-bit GPU base address + depth/array length.
   Out[4] = static_cast<uint32_t> (Tex.GpuIova & 0xFFFFFFFFULL);

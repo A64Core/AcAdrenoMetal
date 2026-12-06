@@ -24,33 +24,39 @@ struct BoundBufferSlot {
 };
 
 struct BoundTextureSlot {
-  bool                    Valid         = false;
-  uint64_t                GpuIova       = 0ULL;
-  uint32_t                Width         = 1u;
-  uint32_t                Height        = 1u;
-  uint32_t                BytesPerRow   = 0u;
-  AcAdreno::AcPixelFormat Format        = AcAdreno::AcPixelFormat::BGRA8Unorm;
-  uint32_t                Depth         = 1u;
-  uint32_t                ArrayLength   = 1u;
-  uint32_t                BytesPerImage = 0u;
-  AcAdreno::AcTextureType Type          = AcAdreno::AcTextureType::Tex2D;
-  uint8_t                 Swizzle[4]    = {0u, 1u, 2u, 3u};
+  bool                    Valid           = false;
+  uint64_t                GpuIova         = 0ULL;
+  uint32_t                Width           = 1u;
+  uint32_t                Height          = 1u;
+  uint32_t                BytesPerRow     = 0u;
+  AcAdreno::AcPixelFormat Format          = AcAdreno::AcPixelFormat::BGRA8Unorm;
+  uint32_t                Depth           = 1u;
+  uint32_t                ArrayLength     = 1u;
+  uint32_t                BytesPerImage   = 0u;
+  uint32_t                MipLevels       = 1u;
+  uint32_t                PitchAlignShift = 6u;
+  uint32_t                Min3dLayerSize  = 0u;
+  AcAdreno::AcTextureType Type            = AcAdreno::AcTextureType::Tex2D;
+  uint8_t                 Swizzle[4]      = {0u, 1u, 2u, 3u};
 };
 
 BoundTextureSlot
 MakeBoundTextureSlot (AcAdrenoMetalTexture *Tex)
 {
   BoundTextureSlot Slot;
-  Slot.Valid         = true;
-  Slot.GpuIova       = Tex.gpuIova;
-  Slot.Width         = static_cast<uint32_t> (Tex.width);
-  Slot.Height        = static_cast<uint32_t> (Tex.height);
-  Slot.BytesPerRow   = Tex.bytesPerRow;
-  Slot.Format        = Tex.adrenoFormat;
-  Slot.Depth         = static_cast<uint32_t> (Tex.depth);
-  Slot.ArrayLength   = static_cast<uint32_t> (Tex.arrayLength);
-  Slot.BytesPerImage = Tex.bytesPerImage;
-  Slot.Type          = Tex.adrenoTextureType;
+  Slot.Valid           = true;
+  Slot.GpuIova         = Tex.gpuIova;
+  Slot.Width           = static_cast<uint32_t> (Tex.width);
+  Slot.Height          = static_cast<uint32_t> (Tex.height);
+  Slot.BytesPerRow     = Tex.bytesPerRow;
+  Slot.Format          = Tex.adrenoFormat;
+  Slot.Depth           = static_cast<uint32_t> (Tex.depth);
+  Slot.ArrayLength     = static_cast<uint32_t> (Tex.arrayLength);
+  Slot.BytesPerImage   = Tex.bytesPerImage;
+  Slot.MipLevels       = static_cast<uint32_t> (std::max<NSUInteger> (Tex.mipmapLevelCount, 1u));
+  Slot.PitchAlignShift = Tex.pitchAlignShift;
+  Slot.Min3dLayerSize  = Tex.min3dLayerSize;
+  Slot.Type            = Tex.adrenoTextureType;
   [Tex getAdrenoSwizzle:Slot.Swizzle];
   return Slot;
 }
@@ -59,19 +65,31 @@ AcAdreno::AcTextureBinding
 ToTextureBinding (uint32_t SlotIdx, const BoundTextureSlot &S)
 {
   AcAdreno::AcTextureBinding B;
-  B.Slot          = SlotIdx;
-  B.GpuIova       = S.GpuIova;
-  B.Width         = S.Width;
-  B.Height        = S.Height;
-  B.BytesPerRow   = S.BytesPerRow;
-  B.Format        = S.Format;
-  B.Depth         = S.Depth;
-  B.ArrayLength   = S.ArrayLength;
-  B.BytesPerImage = S.BytesPerImage;
-  B.Type          = S.Type;
+  B.Slot            = SlotIdx;
+  B.GpuIova         = S.GpuIova;
+  B.Width           = S.Width;
+  B.Height          = S.Height;
+  B.BytesPerRow     = S.BytesPerRow;
+  B.Format          = S.Format;
+  B.Depth           = S.Depth;
+  B.ArrayLength     = S.ArrayLength;
+  B.BytesPerImage   = S.BytesPerImage;
+  B.MipLevels       = S.MipLevels;
+  B.PitchAlignShift = S.PitchAlignShift;
+  B.Min3dLayerSize  = S.Min3dLayerSize;
+  B.Type            = S.Type;
   std::memcpy (B.Swizzle, S.Swizzle, sizeof (B.Swizzle));
   return B;
 }
+
+struct PendingResolveCopy {
+  AcAdrenoMetalTexture *Src      = nil;
+  uint32_t              SrcSlice = 0u;
+  uint32_t              SrcLevel = 0u;
+  AcAdrenoMetalTexture *Dst      = nil;
+  uint32_t              DstSlice = 0u;
+  uint32_t              DstLevel = 0u;
+};
 
 struct BoundSamplerSlot {
   bool                       Valid = false;
@@ -527,6 +545,7 @@ MtlCullToAc (MTLCullMode Mode)
   uint8_t                                     _stencilRefFront;
   uint8_t                                     _stencilRefBack;
   BOOL                                        _pendingBarrier;
+  std::vector<PendingResolveCopy>             _resolves;
 }
 
 + (void)load
@@ -558,21 +577,30 @@ MtlCullToAc (MTLCullMode Mode)
       [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
     }
     _hasAttachment = YES;
-    if (Att.level > 0u) {
-      char Detail[48];
-      std::snprintf (Detail, sizeof (Detail), "rt=%u level=%lu", rt, static_cast<unsigned long> (Att.level));
-      [_cmdBuf.adrenoDevice logGapOnce:"rp.colorMip" detail:Detail];
-    }
-    if (Att.resolveTexture != nil) {
-      [_cmdBuf.adrenoDevice logGapOnce:"rp.resolveTex" detail:""];
+    if ((Att.resolveTexture != nil) && ((Att.storeAction == MTLStoreActionMultisampleResolve) ||
+                                        (Att.storeAction == MTLStoreActionStoreAndMultisampleResolve))) {
+      AcAdrenoMetalTexture *RTex = static_cast<AcAdrenoMetalTexture *> (Att.resolveTexture);
+      [_cmdBuf retainResource:RTex];
+      if (RTex.isSharedCoherent) {
+        [_cmdBuf trackBufferHandle:RTex.kmdHandle size:RTex.backingSize modified:YES];
+      }
+      PendingResolveCopy Rc;
+      Rc.Src      = Tex;
+      Rc.SrcSlice = static_cast<uint32_t> (Att.slice + Att.depthPlane);
+      Rc.SrcLevel = static_cast<uint32_t> (Att.level);
+      Rc.Dst      = RTex;
+      Rc.DstSlice = static_cast<uint32_t> (Att.resolveSlice + Att.resolveDepthPlane);
+      Rc.DstLevel = static_cast<uint32_t> (Att.resolveLevel);
+      _resolves.push_back (Rc);
     }
 
-    uint64_t SliceOff = static_cast<uint64_t> (Att.slice + Att.depthPlane) * Tex.bytesPerImage;
+    AcAdreno::AcMipLevelInfo Mi       = [Tex mipLevelInfo:Att.level];
+    uint64_t                 SliceOff = [Tex byteOffsetForLevel:Att.level slice:(Att.slice + Att.depthPlane)];
     if (rt == 0u) {
       _passDesc.ColorGpuIova = Tex.gpuIova + SliceOff;
-      _passDesc.Width        = static_cast<uint32_t> (Tex.width);
-      _passDesc.Height       = static_cast<uint32_t> (Tex.height);
-      _passDesc.BytesPerRow  = Tex.bytesPerRow;
+      _passDesc.Width        = Mi.Width;
+      _passDesc.Height       = Mi.Height;
+      _passDesc.BytesPerRow  = Mi.Pitch;
       _passDesc.ColorFormat  = Tex.adrenoFormat;
       _passDesc.ClearColor   = (Att.loadAction == MTLLoadActionClear);
       _passDesc.ClearRgba[0] = static_cast<float> (Att.clearColor.red);
@@ -582,9 +610,9 @@ MtlCullToAc (MTLCullMode Mode)
     } else {
       AcAdreno::AcColorAttachmentDesc Extra;
       Extra.GpuIova      = Tex.gpuIova + SliceOff;
-      Extra.Width        = static_cast<uint32_t> (Tex.width);
-      Extra.Height       = static_cast<uint32_t> (Tex.height);
-      Extra.BytesPerRow  = Tex.bytesPerRow;
+      Extra.Width        = Mi.Width;
+      Extra.Height       = Mi.Height;
+      Extra.BytesPerRow  = Mi.Pitch;
       Extra.Format       = Tex.adrenoFormat;
       Extra.Clear        = (Att.loadAction == MTLLoadActionClear);
       Extra.ClearRgba[0] = static_cast<float> (Att.clearColor.red);
@@ -606,19 +634,17 @@ MtlCullToAc (MTLCullMode Mode)
     if (DTex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:DTex.kmdHandle size:DTex.backingSize modified:YES];
     }
-    _hasAttachment = YES;
-    if (DepthAtt.level > 0u) {
-      [_cmdBuf.adrenoDevice logGapOnce:"rp.depthMip" detail:""];
-    }
-    uint64_t DepthSliceOff     = static_cast<uint64_t> (DepthAtt.slice + DepthAtt.depthPlane) * DTex.bytesPerImage;
-    _passDesc.DepthGpuIova     = DTex.gpuIova + DepthSliceOff;
-    _passDesc.DepthBytesPerRow = DTex.bytesPerRow;
+    _hasAttachment               = YES;
+    AcAdreno::AcMipLevelInfo DMi = [DTex mipLevelInfo:DepthAtt.level];
+    uint64_t DepthOff          = [DTex byteOffsetForLevel:DepthAtt.level slice:(DepthAtt.slice + DepthAtt.depthPlane)];
+    _passDesc.DepthGpuIova     = DTex.gpuIova + DepthOff;
+    _passDesc.DepthBytesPerRow = DMi.Pitch;
     _passDesc.DepthFormat      = DTex.adrenoFormat;
     _passDesc.ClearDepth       = (DepthAtt.loadAction == MTLLoadActionClear);
     _passDesc.ClearDepthVal    = static_cast<float> (DepthAtt.clearDepth);
     if (_passDesc.Width == 0u) {
-      _passDesc.Width  = static_cast<uint32_t> (DTex.width);
-      _passDesc.Height = static_cast<uint32_t> (DTex.height);
+      _passDesc.Width  = DMi.Width;
+      _passDesc.Height = DMi.Height;
     }
   }
 
@@ -629,18 +655,19 @@ MtlCullToAc (MTLCullMode Mode)
     if (STex.isSharedCoherent) {
       [_cmdBuf trackBufferHandle:STex.kmdHandle size:STex.backingSize modified:YES];
     }
-    _hasAttachment            = YES;
-    _passDesc.ClearStencil    = (StencilAtt.loadAction == MTLLoadActionClear);
-    _passDesc.ClearStencilVal = static_cast<uint8_t> (StencilAtt.clearStencil & 0xFFu);
-    uint64_t StencilOff       = static_cast<uint64_t> (StencilAtt.slice + StencilAtt.depthPlane) * STex.bytesPerImage;
-    uint64_t StencilIova      = STex.gpuIova + StencilOff;
+    _hasAttachment               = YES;
+    _passDesc.ClearStencil       = (StencilAtt.loadAction == MTLLoadActionClear);
+    _passDesc.ClearStencilVal    = static_cast<uint8_t> (StencilAtt.clearStencil & 0xFFu);
+    AcAdreno::AcMipLevelInfo SMi = [STex mipLevelInfo:StencilAtt.level];
+    uint64_t StencilOff  = [STex byteOffsetForLevel:StencilAtt.level slice:(StencilAtt.slice + StencilAtt.depthPlane)];
+    uint64_t StencilIova = STex.gpuIova + StencilOff;
     if (StencilIova != _passDesc.DepthGpuIova) {
       _passDesc.StencilGpuIova     = StencilIova;
-      _passDesc.StencilBytesPerRow = STex.bytesPerRow;
+      _passDesc.StencilBytesPerRow = SMi.Pitch;
     }
     if (_passDesc.Width == 0u) {
-      _passDesc.Width  = static_cast<uint32_t> (STex.width);
-      _passDesc.Height = static_cast<uint32_t> (STex.height);
+      _passDesc.Width  = SMi.Width;
+      _passDesc.Height = SMi.Height;
     }
   }
   if (descriptor.renderTargetArrayLength > 1u) {
@@ -1367,6 +1394,75 @@ MtlCullToAc (MTLCullMode Mode)
       }
     }
   }
+  for (const auto &Rc : _resolves) {
+    if ((Rc.Src == nil) || (Rc.Dst == nil)) {
+      continue;
+    }
+    AcAdreno::AcMipLevelInfo SMi    = [Rc.Src mipLevelInfo:Rc.SrcLevel];
+    AcAdreno::AcMipLevelInfo DMi    = [Rc.Dst mipLevelInfo:Rc.DstLevel];
+    uint64_t                 SrcOff = [Rc.Src byteOffsetForLevel:Rc.SrcLevel slice:Rc.SrcSlice];
+    uint64_t                 DstOff = [Rc.Dst byteOffsetForLevel:Rc.DstLevel slice:Rc.DstSlice];
+    uint32_t                 CopyW  = std::min (SMi.Width, DMi.Width);
+    uint32_t                 CopyH  = std::min (SMi.Height, DMi.Height);
+    if ((CopyW == 0u) || (CopyH == 0u)) {
+      continue;
+    }
+    bool CanUseA2d = ((SMi.Pitch & 63u) == 0u) && ((DMi.Pitch & 63u) == 0u) && (Rc.Src.gpuIova != 0ULL) &&
+                     (Rc.Dst.gpuIova != 0ULL) && (AcAdreno::AcPixelFormatBytesPerPixel (Rc.Src.adrenoFormat) == 4u) &&
+                     (AcAdreno::AcPixelFormatBytesPerPixel (Rc.Dst.adrenoFormat) == 4u);
+    if (CanUseA2d) {
+      AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
+      if (PoolEntry != nullptr) {
+        AcAdreno::AcBlit2DCopyDesc Desc;
+        Desc.SrcGpuIova     = Rc.Src.gpuIova + SrcOff;
+        Desc.SrcWidth       = SMi.Width;
+        Desc.SrcHeight      = SMi.Height;
+        Desc.SrcBytesPerRow = SMi.Pitch;
+        Desc.SrcFormat      = Rc.Src.adrenoFormat;
+        Desc.DstGpuIova     = Rc.Dst.gpuIova + DstOff;
+        Desc.DstWidth       = DMi.Width;
+        Desc.DstHeight      = DMi.Height;
+        Desc.DstBytesPerRow = DMi.Pitch;
+        Desc.DstFormat      = Rc.Dst.adrenoFormat;
+        Desc.CopyWidth      = CopyW;
+        Desc.CopyHeight     = CopyH;
+        Desc.ScratchTsIova  = PoolEntry->ScratchTs.GpuIova;
+        AcAdreno::AcPm4Stream Pm4;
+        std::string           Err;
+        if (AcAdreno::EmitA2dTextureCopy (Pm4, Desc, &Err)) {
+          AcAdreno::AcPoolSlice Ib;
+          if (Pm4.UploadToPool (PoolEntry->Pool, &Ib)) {
+            AcAdreno::AcCommandOp Op;
+            Op.Kind     = AcAdreno::AcCommandOpKind::GpuIb;
+            Op.IbIova   = Ib.GpuIova;
+            Op.IbDwords = Pm4.Count ();
+            [_cmdBuf appendCommandOp:Op];
+            continue;
+          }
+        }
+      }
+    }
+    AcAdreno::AcCommandOp Op;
+    Op.Kind        = AcAdreno::AcCommandOpKind::HostCopyTexture;
+    Op.SrcHandle   = Rc.Src.kmdHandle;
+    Op.SrcCpuPtr   = Rc.Src.cpuPtr;
+    Op.SrcSize     = Rc.Src.backingSize;
+    Op.SrcOffset   = SrcOff;
+    Op.SrcRowBytes = SMi.Pitch;
+    Op.SrcSurface  = Rc.Src.iosurface;
+    Op.SrcPlane    = static_cast<uint32_t> (Rc.Src.iosurfacePlane);
+    Op.DstHandle   = Rc.Dst.kmdHandle;
+    Op.DstCpuPtr   = Rc.Dst.cpuPtr;
+    Op.DstSize     = Rc.Dst.backingSize;
+    Op.DstOffset   = DstOff;
+    Op.DstRowBytes = DMi.Pitch;
+    Op.DstSurface  = Rc.Dst.iosurface;
+    Op.DstPlane    = static_cast<uint32_t> (Rc.Dst.iosurfacePlane);
+    Op.CopyWidth   = CopyW;
+    Op.CopyHeight  = CopyH;
+    Op.Bpp         = AcAdreno::AcPixelFormatBytesPerPixel (Rc.Src.adrenoFormat);
+    [_cmdBuf appendCommandOp:Op];
+  }
   [super endEncoding];
 }
 
@@ -1506,12 +1602,6 @@ MtlCullToAc (MTLCullMode Mode)
        destinationLevel:(NSUInteger)destinationLevel
       destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  if ((sourceLevel > 0u) || (destinationLevel > 0u)) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "src=%lu dst=%lu", static_cast<unsigned long> (sourceLevel),
-                   static_cast<unsigned long> (destinationLevel));
-    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyTexMip" detail:Detail];
-  }
   if ((sourceTexture == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1527,12 +1617,16 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
   }
 
-  NSUInteger DepthCount  = std::max<NSUInteger> (sourceSize.depth, 1u);
-  uint64_t   SrcSliceOff = static_cast<uint64_t> (sourceSlice + sourceOrigin.z) * Src.bytesPerImage;
-  uint64_t   DstSliceOff = static_cast<uint64_t> (destinationSlice + destinationOrigin.z) * Dst.bytesPerImage;
+  AcAdreno::AcMipLevelInfo SMi         = [Src mipLevelInfo:sourceLevel];
+  AcAdreno::AcMipLevelInfo DMi         = [Dst mipLevelInfo:destinationLevel];
+  NSUInteger               DepthCount  = std::max<NSUInteger> (sourceSize.depth, 1u);
+  uint64_t                 SrcSliceOff = [Src byteOffsetForLevel:sourceLevel slice:(sourceSlice + sourceOrigin.z)];
+  uint64_t DstSliceOff = [Dst byteOffsetForLevel:destinationLevel slice:(destinationSlice + destinationOrigin.z)];
+  uint64_t SrcZStride  = (Src.textureType == MTLTextureType3D) ? SMi.Size0 : Src.bytesPerImage;
+  uint64_t DstZStride  = (Dst.textureType == MTLTextureType3D) ? DMi.Size0 : Dst.bytesPerImage;
 
   // Prefer hardware A2D 2D copy for single-plane 64B-aligned 32-bit surfaces.
-  bool CanUseA2d = (DepthCount == 1u) && ((Src.bytesPerRow & 63u) == 0u) && ((Dst.bytesPerRow & 63u) == 0u) &&
+  bool CanUseA2d = (DepthCount == 1u) && ((SMi.Pitch & 63u) == 0u) && ((DMi.Pitch & 63u) == 0u) &&
                    (Src.gpuIova != 0ULL) && (Dst.gpuIova != 0ULL) &&
                    (AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat) == 4u) &&
                    (AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat) == 4u);
@@ -1541,16 +1635,16 @@ MtlCullToAc (MTLCullMode Mode)
     if (PoolEntry != nullptr) {
       AcAdreno::AcBlit2DCopyDesc Desc;
       Desc.SrcGpuIova     = Src.gpuIova + SrcSliceOff;
-      Desc.SrcWidth       = static_cast<uint32_t> (Src.width);
-      Desc.SrcHeight      = static_cast<uint32_t> (Src.height);
-      Desc.SrcBytesPerRow = Src.bytesPerRow;
+      Desc.SrcWidth       = SMi.Width;
+      Desc.SrcHeight      = SMi.Height;
+      Desc.SrcBytesPerRow = SMi.Pitch;
       Desc.SrcFormat      = Src.adrenoFormat;
       Desc.SrcX           = static_cast<uint32_t> (sourceOrigin.x);
       Desc.SrcY           = static_cast<uint32_t> (sourceOrigin.y);
       Desc.DstGpuIova     = Dst.gpuIova + DstSliceOff;
-      Desc.DstWidth       = static_cast<uint32_t> (Dst.width);
-      Desc.DstHeight      = static_cast<uint32_t> (Dst.height);
-      Desc.DstBytesPerRow = Dst.bytesPerRow;
+      Desc.DstWidth       = DMi.Width;
+      Desc.DstHeight      = DMi.Height;
+      Desc.DstBytesPerRow = DMi.Pitch;
       Desc.DstFormat      = Dst.adrenoFormat;
       Desc.DstX           = static_cast<uint32_t> (destinationOrigin.x);
       Desc.DstY           = static_cast<uint32_t> (destinationOrigin.y);
@@ -1581,19 +1675,18 @@ MtlCullToAc (MTLCullMode Mode)
     Op.SrcHandle   = Src.kmdHandle;
     Op.SrcCpuPtr   = Src.cpuPtr;
     Op.SrcSize     = Src.backingSize;
-    Op.SrcOffset   = SrcSliceOff + static_cast<uint64_t> (z) * Src.bytesPerImage +
-                     static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow +
-                     static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-    Op.SrcRowBytes = Src.bytesPerRow;
+    Op.SrcOffset   = SrcSliceOff + static_cast<uint64_t> (z) * SrcZStride +
+                     static_cast<uint64_t> (sourceOrigin.y) * SMi.Pitch + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = SMi.Pitch;
     Op.SrcSurface  = Src.iosurface;
     Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
     Op.DstHandle   = Dst.kmdHandle;
     Op.DstCpuPtr   = Dst.cpuPtr;
     Op.DstSize     = Dst.backingSize;
-    Op.DstOffset   = DstSliceOff + static_cast<uint64_t> (z) * Dst.bytesPerImage +
-                     static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow +
+    Op.DstOffset   = DstSliceOff + static_cast<uint64_t> (z) * DstZStride +
+                     static_cast<uint64_t> (destinationOrigin.y) * DMi.Pitch +
                      static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-    Op.DstRowBytes = Dst.bytesPerRow;
+    Op.DstRowBytes = DMi.Pitch;
     Op.DstSurface  = Dst.iosurface;
     Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
     Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
@@ -1612,23 +1705,27 @@ MtlCullToAc (MTLCullMode Mode)
              sliceCount:(NSUInteger)sliceCount
              levelCount:(NSUInteger)levelCount
 {
-  (void)levelCount;
-  if ((sourceTexture == nil) || (destinationTexture == nil) || (sliceCount == 0u)) {
+  if ((sourceTexture == nil) || (destinationTexture == nil) || (sliceCount == 0u) || (levelCount == 0u)) {
     return;
   }
-  MTLSize Sz = MTLSizeMake (std::min (sourceTexture.width, destinationTexture.width),
-                            std::min (sourceTexture.height, destinationTexture.height),
-                            std::min (sourceTexture.depth, destinationTexture.depth));
-  for (NSUInteger s = 0; s < sliceCount; ++s) {
-    [self copyFromTexture:sourceTexture
-              sourceSlice:(sourceSlice + s)
-              sourceLevel:sourceLevel
-             sourceOrigin:MTLOriginMake (0u, 0u, 0u)
-               sourceSize:Sz
-                toTexture:destinationTexture
-         destinationSlice:(destinationSlice + s)
-         destinationLevel:destinationLevel
-        destinationOrigin:MTLOriginMake (0u, 0u, 0u)];
+  AcAdrenoMetalTexture *Src = static_cast<AcAdrenoMetalTexture *> (sourceTexture);
+  AcAdrenoMetalTexture *Dst = static_cast<AcAdrenoMetalTexture *> (destinationTexture);
+  for (NSUInteger l = 0; l < levelCount; ++l) {
+    AcAdreno::AcMipLevelInfo SMi = [Src mipLevelInfo:(sourceLevel + l)];
+    AcAdreno::AcMipLevelInfo DMi = [Dst mipLevelInfo:(destinationLevel + l)];
+    MTLSize                  Sz =
+      MTLSizeMake (std::min (SMi.Width, DMi.Width), std::min (SMi.Height, DMi.Height), std::min (SMi.Depth, DMi.Depth));
+    for (NSUInteger s = 0; s < sliceCount; ++s) {
+      [self copyFromTexture:sourceTexture
+                sourceSlice:(sourceSlice + s)
+                sourceLevel:(sourceLevel + l)
+               sourceOrigin:MTLOriginMake (0u, 0u, 0u)
+                 sourceSize:Sz
+                  toTexture:destinationTexture
+           destinationSlice:(destinationSlice + s)
+           destinationLevel:(destinationLevel + l)
+          destinationOrigin:MTLOriginMake (0u, 0u, 0u)];
+    }
   }
 }
 
@@ -1660,11 +1757,6 @@ MtlCullToAc (MTLCullMode Mode)
       destinationLevel:(NSUInteger)destinationLevel
      destinationOrigin:(MTLOrigin)destinationOrigin
 {
-  if (destinationLevel > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "dst=%lu", static_cast<unsigned long> (destinationLevel));
-    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyBufToTexMip" detail:Detail];
-  }
   if ((sourceBuffer == nil) || (destinationTexture == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1680,13 +1772,15 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.backingSize modified:YES];
   }
 
-  uint32_t   Bpp        = AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat);
-  uint32_t   SrcRow     = (sourceBytesPerRow > 0u) ? static_cast<uint32_t> (sourceBytesPerRow)
-                                                   : static_cast<uint32_t> (sourceSize.width * Bpp);
-  uint64_t   SrcImg     = (sourceBytesPerImage > 0u) ? static_cast<uint64_t> (sourceBytesPerImage)
-                                                     : (static_cast<uint64_t> (SrcRow) * sourceSize.height);
-  NSUInteger DepthCount = std::max<NSUInteger> (sourceSize.depth, 1u);
-  uint64_t   DstBaseOff = static_cast<uint64_t> (destinationSlice + destinationOrigin.z) * Dst.bytesPerImage;
+  AcAdreno::AcMipLevelInfo DMi    = [Dst mipLevelInfo:destinationLevel];
+  uint32_t                 Bpp    = AcAdreno::AcPixelFormatBytesPerPixel (Dst.adrenoFormat);
+  uint32_t                 SrcRow = (sourceBytesPerRow > 0u) ? static_cast<uint32_t> (sourceBytesPerRow)
+                                                             : static_cast<uint32_t> (sourceSize.width * Bpp);
+  uint64_t                 SrcImg = (sourceBytesPerImage > 0u) ? static_cast<uint64_t> (sourceBytesPerImage)
+                                                               : (static_cast<uint64_t> (SrcRow) * sourceSize.height);
+  NSUInteger               DepthCount = std::max<NSUInteger> (sourceSize.depth, 1u);
+  uint64_t DstBaseOff = [Dst byteOffsetForLevel:destinationLevel slice:(destinationSlice + destinationOrigin.z)];
+  uint64_t DstZStride = (Dst.textureType == MTLTextureType3D) ? DMi.Size0 : Dst.bytesPerImage;
 
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;
@@ -1699,10 +1793,10 @@ MtlCullToAc (MTLCullMode Mode)
     Op.DstHandle   = Dst.kmdHandle;
     Op.DstCpuPtr   = Dst.cpuPtr;
     Op.DstSize     = Dst.backingSize;
-    Op.DstOffset   = DstBaseOff + static_cast<uint64_t> (z) * Dst.bytesPerImage +
-                     static_cast<uint64_t> (destinationOrigin.y) * Dst.bytesPerRow +
+    Op.DstOffset   = DstBaseOff + static_cast<uint64_t> (z) * DstZStride +
+                     static_cast<uint64_t> (destinationOrigin.y) * DMi.Pitch +
                      static_cast<uint64_t> (destinationOrigin.x) * Bpp;
-    Op.DstRowBytes = Dst.bytesPerRow;
+    Op.DstRowBytes = DMi.Pitch;
     Op.DstSurface  = Dst.iosurface;
     Op.DstPlane    = static_cast<uint32_t> (Dst.iosurfacePlane);
     Op.CopyWidth   = static_cast<uint32_t> (sourceSize.width);
@@ -1749,11 +1843,6 @@ MtlCullToAc (MTLCullMode Mode)
     destinationBytesPerRow:(NSUInteger)destinationBytesPerRow
   destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
-  if (sourceLevel > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "src=%lu", static_cast<unsigned long> (sourceLevel));
-    [_cmdBuf.adrenoDevice logGapOnce:"blit.copyTexToBufMip" detail:Detail];
-  }
   if ((sourceTexture == nil) || (destinationBuffer == nil) || (sourceSize.width == 0u) || (sourceSize.height == 0u)) {
     return;
   }
@@ -1769,13 +1858,15 @@ MtlCullToAc (MTLCullMode Mode)
     [_cmdBuf trackBufferHandle:Dst.kmdHandle size:Dst.gpuBuffer.Size modified:YES];
   }
 
-  uint32_t   Bpp        = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
-  uint32_t   DstRow     = (destinationBytesPerRow > 0u) ? static_cast<uint32_t> (destinationBytesPerRow)
-                                                        : static_cast<uint32_t> (sourceSize.width * Bpp);
+  AcAdreno::AcMipLevelInfo SMi    = [Src mipLevelInfo:sourceLevel];
+  uint32_t                 Bpp    = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
+  uint32_t                 DstRow = (destinationBytesPerRow > 0u) ? static_cast<uint32_t> (destinationBytesPerRow)
+                                                                  : static_cast<uint32_t> (sourceSize.width * Bpp);
   uint64_t   DstImg     = (destinationBytesPerImage > 0u) ? static_cast<uint64_t> (destinationBytesPerImage)
                                                           : (static_cast<uint64_t> (DstRow) * sourceSize.height);
   NSUInteger DepthCount = std::max<NSUInteger> (sourceSize.depth, 1u);
-  uint64_t   SrcBaseOff = static_cast<uint64_t> (sourceSlice + sourceOrigin.z) * Src.bytesPerImage;
+  uint64_t   SrcBaseOff = [Src byteOffsetForLevel:sourceLevel slice:(sourceSlice + sourceOrigin.z)];
+  uint64_t   SrcZStride = (Src.textureType == MTLTextureType3D) ? SMi.Size0 : Src.bytesPerImage;
 
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;
@@ -1783,10 +1874,9 @@ MtlCullToAc (MTLCullMode Mode)
     Op.SrcHandle   = Src.kmdHandle;
     Op.SrcCpuPtr   = Src.cpuPtr;
     Op.SrcSize     = Src.backingSize;
-    Op.SrcOffset   = SrcBaseOff + static_cast<uint64_t> (z) * Src.bytesPerImage +
-                     static_cast<uint64_t> (sourceOrigin.y) * Src.bytesPerRow +
-                     static_cast<uint64_t> (sourceOrigin.x) * Bpp;
-    Op.SrcRowBytes = Src.bytesPerRow;
+    Op.SrcOffset   = SrcBaseOff + static_cast<uint64_t> (z) * SrcZStride +
+                     static_cast<uint64_t> (sourceOrigin.y) * SMi.Pitch + static_cast<uint64_t> (sourceOrigin.x) * Bpp;
+    Op.SrcRowBytes = SMi.Pitch;
     Op.SrcSurface  = Src.iosurface;
     Op.SrcPlane    = static_cast<uint32_t> (Src.iosurfacePlane);
     Op.DstHandle   = Dst.kmdHandle;
@@ -1934,12 +2024,38 @@ MtlCullToAc (MTLCullMode Mode)
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture
 {
-  char Detail[64];
-  std::snprintf (Detail, sizeof (Detail), "%lux%lu mips=%lu",
-                 static_cast<unsigned long> ((texture != nil) ? texture.width : 0u),
-                 static_cast<unsigned long> ((texture != nil) ? texture.height : 0u),
-                 static_cast<unsigned long> ((texture != nil) ? texture.mipmapLevelCount : 0u));
-  [_cmdBuf.adrenoDevice logGapOnce:"blit.genMipmaps" detail:Detail];
+  if ((texture == nil) || (texture.mipmapLevelCount <= 1u)) {
+    return;
+  }
+  AcAdrenoMetalTexture *Tex = static_cast<AcAdrenoMetalTexture *> (texture);
+  [_cmdBuf retainResource:Tex];
+  if (Tex.isSharedCoherent) {
+    [_cmdBuf trackBufferHandle:Tex.kmdHandle size:Tex.backingSize modified:YES];
+  }
+
+  auto MipGen         = std::make_shared<AcAdreno::AcMipGenDesc> ();
+  MipGen->Format      = Tex.adrenoFormat;
+  MipGen->MipCount    = std::min<uint32_t> (static_cast<uint32_t> (Tex.mipmapLevelCount), AcAdreno::kAcMaxMipLevels);
+  MipGen->Is3D        = (Tex.textureType == MTLTextureType3D);
+  MipGen->ArraySlices = static_cast<uint32_t> (std::max<NSUInteger> (Tex.arrayLength, 1u));
+  if ((Tex.textureType == MTLTextureTypeCube) || (Tex.textureType == MTLTextureTypeCubeArray)) {
+    MipGen->ArraySlices = std::max<uint32_t> (MipGen->ArraySlices * 6u, 6u);
+  }
+  MipGen->LayerSize = Tex.bytesPerImage;
+  for (uint32_t Lvl = 0u; Lvl < MipGen->MipCount; ++Lvl) {
+    MipGen->Levels[Lvl] = [Tex mipLevelInfo:Lvl];
+  }
+
+  AcAdreno::AcCommandOp Op;
+  Op.Kind       = AcAdreno::AcCommandOpKind::HostGenerateMipmaps;
+  Op.DstHandle  = Tex.kmdHandle;
+  Op.DstCpuPtr  = Tex.cpuPtr;
+  Op.DstSize    = Tex.backingSize;
+  Op.DstSurface = Tex.iosurface;
+  Op.DstPlane   = static_cast<uint32_t> (Tex.iosurfacePlane);
+  Op.Bpp        = AcAdreno::AcPixelFormatBytesPerPixel (Tex.adrenoFormat);
+  Op.MipGen     = std::move (MipGen);
+  [_cmdBuf appendCommandOp:Op];
 }
 
 - (void)updateFence:(id<MTLFence>)fence

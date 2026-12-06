@@ -389,6 +389,9 @@
   MTLTextureSwizzleChannels _swizzle;
   uint32_t                  _bytesPerRow;
   uint32_t                  _bytesPerImage;
+  uint32_t                  _pitchAlignShift;
+  uint32_t                  _min3dLayerSize;
+  AcAdreno::AcMipLevelInfo  _mips[AcAdreno::kAcMaxMipLevels];
   AcAdreno::AcTextureType   _adrenoTextureType;
   NSUInteger                _protectionOptions;
   int                       _responsibleProcess;
@@ -433,13 +436,9 @@
   _swizzle            = descriptor.swizzle;
   _protectionOptions  = 0u;
   _responsibleProcess = 0;
-  if (_mipmapLevelCount > 1u) {
-    char Detail[64];
-    std::snprintf (Detail, sizeof (Detail), "mips=%lu %lux%lu fmt=%lu", static_cast<unsigned long> (_mipmapLevelCount),
-                   static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
-                   static_cast<unsigned long> (_pixelFormat));
-    [_device logGapOnce:"tex.mipmap" detail:Detail];
-  }
+  _pitchAlignShift    = 6u;
+  _min3dLayerSize     = 0u;
+  std::memset (_mips, 0, sizeof (_mips));
   if (_sampleCount > 1u) {
     char Detail[48];
     std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (_sampleCount));
@@ -481,16 +480,72 @@
   _device = device;
   [self initCommonFromDescriptor:descriptor];
 
+  // Compute exact A6xx TILE6_LINEAR mipmap layout matching Mesa fdl/fd6_layout.c.
   uint32_t Bpp      = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
-  _bytesPerRow      = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
-  NSUInteger Slices = std::max<NSUInteger> (_depth * _arrayLength, 1u);
-  if (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) {
-    Slices = std::max<NSUInteger> (Slices, 6u);
+  uint32_t CppShift = 0u;
+  while ((1u << CppShift) < Bpp) {
+    ++CppShift;
   }
-  size_t RawSlice  = static_cast<size_t> (_bytesPerRow) * _height;
-  _bytesPerImage   = static_cast<uint32_t> ((Slices > 1u) ? ((RawSlice + 4095u) & ~size_t (4095u)) : RawSlice);
-  size_t AllocSize = std::max<size_t> (static_cast<size_t> (_bytesPerImage) * Slices, 64u);
-  bool   Uncached  = (_storageMode == MTLStorageModePrivate) || (_cpuCacheMode == MTLCPUCacheModeWriteCombined);
+  _pitchAlignShift     = 6u + CppShift;
+  uint32_t PitchAlign  = 1u << _pitchAlignShift;
+  uint32_t Pitch0      = (static_cast<uint32_t> (_width) * Bpp + PitchAlign - 1u) & ~(PitchAlign - 1u);
+  uint32_t MipCount    = std::min<uint32_t> (static_cast<uint32_t> (_mipmapLevelCount), AcAdreno::kAcMaxMipLevels);
+  _mipmapLevelCount    = MipCount;
+  bool     Is3D        = (_textureType == MTLTextureType3D);
+  uint32_t ArraySlices = static_cast<uint32_t> (std::max<NSUInteger> (_arrayLength, 1u));
+  if ((_textureType == MTLTextureTypeCube) || (_textureType == MTLTextureTypeCubeArray)) {
+    ArraySlices = std::max<uint32_t> (ArraySlices * 6u, 6u);
+  }
+
+  uint64_t CurSize      = 0ULL;
+  uint32_t Min3dLayerSz = 0u;
+  for (uint32_t Lvl = 0u; Lvl < MipCount; ++Lvl) {
+    uint32_t W        = std::max<uint32_t> (static_cast<uint32_t> (_width) >> Lvl, 1u);
+    uint32_t H        = std::max<uint32_t> (static_cast<uint32_t> (_height) >> Lvl, 1u);
+    uint32_t D        = Is3D ? std::max<uint32_t> (static_cast<uint32_t> (_depth) >> Lvl, 1u) : 1u;
+    uint32_t MinPitch = std::max<uint32_t> (Pitch0 >> Lvl, 1u);
+    uint32_t Pitch    = (MinPitch + PitchAlign - 1u) & ~(PitchAlign - 1u);
+    // Pad final linear mip height to 4 rows to prevent A6xx 16x4 over-fetch faults.
+    uint32_t HAlloc     = (Lvl + 1u == MipCount) ? ((H + 3u) & ~3u) : H;
+    uint32_t SliceBytes = Pitch * HAlloc;
+
+    if (Is3D) {
+      if (Lvl == 0u) {
+        SliceBytes = (SliceBytes + 4095u) & ~4095u;
+      } else if (Min3dLayerSz != 0u) {
+        SliceBytes = Min3dLayerSz;
+      } else {
+        uint32_t Reduced = std::max<uint32_t> (_mips[0].Size0 >> (Lvl * 2u), 1u);
+        if ((Pitch != (_mips[Lvl - 1u].Pitch / 2u)) || (Reduced < SliceBytes) || ((Reduced & 4095u) != 0u)) {
+          SliceBytes   = (std::max (Reduced, SliceBytes) + 4095u) & ~4095u;
+          Min3dLayerSz = SliceBytes;
+        } else {
+          SliceBytes = Reduced;
+        }
+      }
+    }
+
+    _mips[Lvl].Offset = CurSize;
+    _mips[Lvl].Width  = W;
+    _mips[Lvl].Height = H;
+    _mips[Lvl].Depth  = D;
+    _mips[Lvl].Pitch  = Pitch;
+    _mips[Lvl].Size0  = SliceBytes;
+    CurSize += static_cast<uint64_t> (SliceBytes) * D;
+  }
+
+  _bytesPerRow = _mips[0].Pitch;
+  size_t AllocSize;
+  if (Is3D) {
+    _bytesPerImage  = _mips[0].Size0;
+    _min3dLayerSize = _mips[MipCount - 1u].Size0;
+    AllocSize       = std::max<size_t> (static_cast<size_t> (CurSize), 64u);
+  } else {
+    uint64_t LayerBytes = (ArraySlices > 1u) ? ((CurSize + 4095ULL) & ~4095ULL) : CurSize;
+    _bytesPerImage      = static_cast<uint32_t> (LayerBytes);
+    AllocSize           = std::max<size_t> (static_cast<size_t> (LayerBytes) * ArraySlices, 64u);
+  }
+  bool Uncached = (_storageMode == MTLStorageModePrivate) || (_cpuCacheMode == MTLCPUCacheModeWriteCombined);
   {
     std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
     if (![_device kmd]->AllocBuffer (AllocSize, Uncached, &_ownedBuf)) {
@@ -552,7 +607,13 @@
     uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
     _bytesPerRow = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
   }
-  _bytesPerImage = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
+  _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
+  _mips[0].Offset = 0ULL;
+  _mips[0].Width  = static_cast<uint32_t> (_width);
+  _mips[0].Height = static_cast<uint32_t> (_height);
+  _mips[0].Depth  = static_cast<uint32_t> (_depth);
+  _mips[0].Pitch  = _bytesPerRow;
+  _mips[0].Size0  = _bytesPerImage;
   return self;
 }
 
@@ -573,8 +634,14 @@
   _backingBuffer = buffer;
   _bufferOffset  = offset;
   [self initCommonFromDescriptor:descriptor];
-  _bytesPerRow   = static_cast<uint32_t> (bytesPerRow);
-  _bytesPerImage = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
+  _bytesPerRow    = static_cast<uint32_t> (bytesPerRow);
+  _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
+  _mips[0].Offset = 0ULL;
+  _mips[0].Width  = static_cast<uint32_t> (_width);
+  _mips[0].Height = static_cast<uint32_t> (_height);
+  _mips[0].Depth  = static_cast<uint32_t> (_depth);
+  _mips[0].Pitch  = _bytesPerRow;
+  _mips[0].Size0  = _bytesPerImage;
   return self;
 }
 
@@ -610,40 +677,33 @@
       [_device logMessage:Msg];
     }
   }
-  _textureType        = textureType;
-  _adrenoTextureType  = AcAdreno::AcTextureTypeFromMtl (textureType);
-  _width              = parent.width;
-  _height             = parent.height;
-  _depth              = parent.depth;
-  _mipmapLevelCount   = std::max<NSUInteger> (levelRange.length, 1u);
-  _sampleCount        = parent.sampleCount;
-  _arrayLength        = std::max<NSUInteger> (sliceRange.length, 1u);
-  _usage              = parent.usage;
-  _resourceOptions    = parent.resourceOptions;
-  _storageMode        = parent.storageMode;
-  _cpuCacheMode       = parent.cpuCacheMode;
-  _hazardTrackingMode = parent.hazardTrackingMode;
-  _purgeableState     = MTLPurgeableStateNonVolatile;
-  _swizzle            = swizzle;
-  _bytesPerRow        = parent.bytesPerRow;
-  _bytesPerImage      = parent.bytesPerImage;
-  if (_parentRelativeLevel > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "baseMip=%lu", static_cast<unsigned long> (_parentRelativeLevel));
-    [_device logGapOnce:"texView.mipOffset" detail:Detail];
-  }
-  if (_parentRelativeSlice > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "baseSlice=%lu", static_cast<unsigned long> (_parentRelativeSlice));
-    [_device logGapOnce:"texView.sliceOffset" detail:Detail];
-  }
-  if ((_swizzle.red != MTLTextureSwizzleRed) || (_swizzle.green != MTLTextureSwizzleGreen) ||
-      (_swizzle.blue != MTLTextureSwizzleBlue) || (_swizzle.alpha != MTLTextureSwizzleAlpha)) {
-    char Detail[64];
-    std::snprintf (Detail, sizeof (Detail), "rgba=%u,%u,%u,%u", static_cast<unsigned> (_swizzle.red),
-                   static_cast<unsigned> (_swizzle.green), static_cast<unsigned> (_swizzle.blue),
-                   static_cast<unsigned> (_swizzle.alpha));
-    [_device logGapOnce:"texView.swizzle" detail:Detail];
+  _textureType       = textureType;
+  _adrenoTextureType = AcAdreno::AcTextureTypeFromMtl (textureType);
+  uint32_t MipCount  = std::min<uint32_t> (static_cast<uint32_t> (std::max<NSUInteger> (levelRange.length, 1u)),
+                                           AcAdreno::kAcMaxMipLevels);
+  AcAdreno::AcMipLevelInfo BaseMip = [parent mipLevelInfo:_parentRelativeLevel];
+  _width                           = BaseMip.Width;
+  _height                          = BaseMip.Height;
+  _depth                           = BaseMip.Depth;
+  _mipmapLevelCount                = MipCount;
+  _sampleCount                     = parent.sampleCount;
+  _arrayLength                     = std::max<NSUInteger> (sliceRange.length, 1u);
+  _usage                           = parent.usage;
+  _resourceOptions                 = parent.resourceOptions;
+  _storageMode                     = parent.storageMode;
+  _cpuCacheMode                    = parent.cpuCacheMode;
+  _hazardTrackingMode              = parent.hazardTrackingMode;
+  _purgeableState                  = MTLPurgeableStateNonVolatile;
+  _swizzle                         = swizzle;
+  _bytesPerRow                     = BaseMip.Pitch;
+  _bytesPerImage                   = parent.bytesPerImage;
+  _pitchAlignShift                 = parent.pitchAlignShift;
+  _min3dLayerSize                  = parent.min3dLayerSize;
+  std::memset (_mips, 0, sizeof (_mips));
+  for (uint32_t v = 0u; v < MipCount; ++v) {
+    AcAdreno::AcMipLevelInfo Pm = [parent mipLevelInfo:(_parentRelativeLevel + v)];
+    _mips[v]                    = Pm;
+    _mips[v].Offset             = (Pm.Offset >= BaseMip.Offset) ? (Pm.Offset - BaseMip.Offset) : 0ULL;
   }
   return self;
 }
@@ -677,7 +737,7 @@
 - (uint64_t)gpuIova
 {
   if (_parentTexture != nil) {
-    return _parentTexture.gpuIova + static_cast<uint64_t> (_parentRelativeSlice) * _parentTexture.bytesPerImage;
+    return _parentTexture.gpuIova + [_parentTexture byteOffsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice];
   }
   if (_backingBuffer != nil) {
     return _backingBuffer.gpuIova + static_cast<uint64_t> (_bufferOffset);
@@ -689,7 +749,10 @@
 {
   if (_parentTexture != nil) {
     uint8_t *Base = _parentTexture.cpuPtr;
-    return (Base != nullptr) ? (Base + _parentRelativeSlice * _parentTexture.bytesPerImage) : nullptr;
+    if (Base == nullptr) {
+      return nullptr;
+    }
+    return Base + [_parentTexture byteOffsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice];
   }
   if (_backingBuffer != nil) {
     uint8_t *Base = _backingBuffer.gpuBuffer.CpuPtr;
@@ -717,6 +780,33 @@
 - (uint32_t)bytesPerImage
 {
   return _bytesPerImage;
+}
+
+- (uint32_t)pitchAlignShift
+{
+  return _pitchAlignShift;
+}
+
+- (uint32_t)min3dLayerSize
+{
+  return _min3dLayerSize;
+}
+
+- (AcAdreno::AcMipLevelInfo)mipLevelInfo:(NSUInteger)level
+{
+  uint32_t MaxLvl  = std::min<uint32_t> (static_cast<uint32_t> (std::max<NSUInteger> (_mipmapLevelCount, 1u)),
+                                         AcAdreno::kAcMaxMipLevels);
+  uint32_t Clamped = static_cast<uint32_t> (std::min<NSUInteger> (level, MaxLvl - 1u));
+  return _mips[Clamped];
+}
+
+- (uint64_t)byteOffsetForLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+  AcAdreno::AcMipLevelInfo Mi = [self mipLevelInfo:level];
+  if (_textureType == MTLTextureType3D) {
+    return Mi.Offset + static_cast<uint64_t> (slice) * Mi.Size0;
+  }
+  return static_cast<uint64_t> (slice) * _bytesPerImage + Mi.Offset;
 }
 
 - (AcAdreno::AcPixelFormat)adrenoFormat
@@ -949,20 +1039,16 @@
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
-  if (level > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "level=%lu", static_cast<unsigned long> (level));
-    [_device logGapOnce:"tex.replaceMip" detail:Detail];
-  }
   if (pixelBytes == nullptr) {
     return;
   }
 
-  uint32_t Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
-  size_t   RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
-  size_t   SrcStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
-  uint8_t *DstBase   = nullptr;
-  bool     Locked    = false;
+  AcAdreno::AcMipLevelInfo Mi        = [self mipLevelInfo:level];
+  uint32_t                 Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
+  size_t                   RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
+  size_t                   SrcStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
+  uint8_t                 *DstBase   = nullptr;
+  bool                     Locked    = false;
 
   IOSurfaceRef Surf = self.iosurface;
   if (Surf != nullptr) {
@@ -978,13 +1064,14 @@
   if (DstBase != nullptr) {
     const auto *Src    = static_cast<const uint8_t *> (pixelBytes);
     size_t SrcImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (SrcStride * region.size.height);
-    NSUInteger DepthCount  = std::max<NSUInteger> (region.size.depth, 1u);
-    size_t     DstSliceOff = static_cast<size_t> (slice) * _bytesPerImage;
+    NSUInteger DepthCount = std::max<NSUInteger> (region.size.depth, 1u);
+    uint64_t   BaseOff    = [self byteOffsetForLevel:level slice:slice];
+    uint64_t   ZStride    = (_textureType == MTLTextureType3D) ? Mi.Size0 : _bytesPerImage;
     for (NSUInteger z = 0; z < DepthCount; ++z) {
-      size_t DstZOff = DstSliceOff + static_cast<size_t> (region.origin.z + z) * _bytesPerImage;
+      size_t DstZOff = static_cast<size_t> (BaseOff + static_cast<uint64_t> (region.origin.z + z) * ZStride);
       for (NSUInteger y = 0; y < region.size.height; ++y) {
-        size_t DstOff = DstZOff + static_cast<size_t> (region.origin.y + y) * _bytesPerRow +
-                        static_cast<size_t> (region.origin.x) * Bpp;
+        size_t DstOff =
+          DstZOff + static_cast<size_t> (region.origin.y + y) * Mi.Pitch + static_cast<size_t> (region.origin.x) * Bpp;
         std::memcpy (DstBase + DstOff, Src + z * SrcImgBytes + y * SrcStride, RowBytes);
       }
     }
@@ -1014,11 +1101,6 @@
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice
 {
-  if (level > 0u) {
-    char Detail[48];
-    std::snprintf (Detail, sizeof (Detail), "level=%lu", static_cast<unsigned long> (level));
-    [_device logGapOnce:"tex.getBytesMip" detail:Detail];
-  }
   if (pixelBytes == nullptr) {
     return;
   }
@@ -1028,11 +1110,12 @@
     [_device kmd]->FlushCache (self.kmdHandle, 0u, self.backingSize, true);
   }
 
-  uint32_t       Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
-  size_t         RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
-  size_t         DstStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
-  const uint8_t *SrcBase   = nullptr;
-  bool           Locked    = false;
+  AcAdreno::AcMipLevelInfo Mi        = [self mipLevelInfo:level];
+  uint32_t                 Bpp       = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
+  size_t                   RowBytes  = static_cast<size_t> (region.size.width) * Bpp;
+  size_t                   DstStride = (bytesPerRow > 0u) ? static_cast<size_t> (bytesPerRow) : RowBytes;
+  const uint8_t           *SrcBase   = nullptr;
+  bool                     Locked    = false;
 
   IOSurfaceRef Surf = self.iosurface;
   if (Surf != nullptr) {
@@ -1048,13 +1131,14 @@
   if (SrcBase != nullptr) {
     auto  *Dst         = static_cast<uint8_t *> (pixelBytes);
     size_t DstImgBytes = (bytesPerImage > 0u) ? static_cast<size_t> (bytesPerImage) : (DstStride * region.size.height);
-    NSUInteger DepthCount  = std::max<NSUInteger> (region.size.depth, 1u);
-    size_t     SrcSliceOff = static_cast<size_t> (slice) * _bytesPerImage;
+    NSUInteger DepthCount = std::max<NSUInteger> (region.size.depth, 1u);
+    uint64_t   BaseOff    = [self byteOffsetForLevel:level slice:slice];
+    uint64_t   ZStride    = (_textureType == MTLTextureType3D) ? Mi.Size0 : _bytesPerImage;
     for (NSUInteger z = 0; z < DepthCount; ++z) {
-      size_t SrcZOff = SrcSliceOff + static_cast<size_t> (region.origin.z + z) * _bytesPerImage;
+      size_t SrcZOff = static_cast<size_t> (BaseOff + static_cast<uint64_t> (region.origin.z + z) * ZStride);
       for (NSUInteger y = 0; y < region.size.height; ++y) {
-        size_t SrcOff = SrcZOff + static_cast<size_t> (region.origin.y + y) * _bytesPerRow +
-                        static_cast<size_t> (region.origin.x) * Bpp;
+        size_t SrcOff =
+          SrcZOff + static_cast<size_t> (region.origin.y + y) * Mi.Pitch + static_cast<size_t> (region.origin.x) * Bpp;
         std::memcpy (Dst + z * DstImgBytes + y * DstStride, SrcBase + SrcOff, RowBytes);
       }
     }

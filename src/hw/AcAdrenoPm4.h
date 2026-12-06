@@ -232,17 +232,20 @@ struct AcDepthStencilDesc {
 uint32_t AcPixelFormatBytesPerPixel (AcPixelFormat Fmt);
 
 struct AcTextureBinding {
-  uint32_t      Slot          = 0;
-  uint64_t      GpuIova       = 0;
-  uint32_t      Width         = 1;
-  uint32_t      Height        = 1;
-  uint32_t      BytesPerRow   = 0;
-  AcPixelFormat Format        = AcPixelFormat::BGRA8Unorm;
-  uint32_t      Depth         = 1;
-  uint32_t      ArrayLength   = 1;
-  uint32_t      BytesPerImage = 0;
-  AcTextureType Type          = AcTextureType::Tex2D;
-  uint8_t       Swizzle[4]    = {0u, 1u, 2u, 3u}; // 0=R, 1=G, 2=B, 3=A, 4=Zero, 5=One
+  uint32_t      Slot            = 0;
+  uint64_t      GpuIova         = 0;
+  uint32_t      Width           = 1;
+  uint32_t      Height          = 1;
+  uint32_t      BytesPerRow     = 0;
+  AcPixelFormat Format          = AcPixelFormat::BGRA8Unorm;
+  uint32_t      Depth           = 1;
+  uint32_t      ArrayLength     = 1;
+  uint32_t      BytesPerImage   = 0;
+  uint32_t      MipLevels       = 1;
+  uint32_t      PitchAlignShift = 6; // log2(pitch alignment in bytes); >= 6
+  uint32_t      Min3dLayerSize  = 0; // Last-level slice size for 3D textures (TEX_MEMOBJ_3_MIN_LAYERSZ)
+  AcTextureType Type            = AcTextureType::Tex2D;
+  uint8_t       Swizzle[4]      = {0u, 1u, 2u, 3u}; // 0=R, 1=G, 2=B, 3=A, 4=Zero, 5=One
 };
 
 struct AcBufferBinding {

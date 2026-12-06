@@ -9,9 +9,132 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace {
+
+float
+HalfBitsToFloat (uint16_t H)
+{
+  uint32_t Sign = static_cast<uint32_t> (H & 0x8000u) << 16;
+  uint32_t Exp  = (H >> 10) & 0x1Fu;
+  uint32_t Mant = H & 0x03FFu;
+  uint32_t Bits = 0u;
+  if (Exp == 0u) {
+    if (Mant == 0u) {
+      Bits = Sign;
+    } else {
+      float F = std::ldexp (static_cast<float> (Mant), -24);
+      return ((H & 0x8000u) != 0u) ? -F : F;
+    }
+  } else if (Exp == 31u) {
+    Bits = Sign | 0x7F800000u | (Mant << 13);
+  } else {
+    Bits = Sign | ((Exp + 112u) << 23) | (Mant << 13);
+  }
+  float Out = 0.0f;
+  std::memcpy (&Out, &Bits, sizeof (Out));
+  return Out;
+}
+
+uint16_t
+FloatToHalfBitsLocal (float F)
+{
+  uint32_t Bits = 0u;
+  std::memcpy (&Bits, &F, sizeof (Bits));
+  uint32_t Sign = (Bits >> 16) & 0x8000u;
+  int32_t  Exp  = static_cast<int32_t> ((Bits >> 23) & 0xFFu) - 127 + 15;
+  uint32_t Mant = Bits & 0x007FFFFFu;
+  if (Exp <= 0) {
+    return static_cast<uint16_t> (Sign);
+  }
+  if (Exp >= 31) {
+    return static_cast<uint16_t> (Sign | 0x7C00u);
+  }
+  return static_cast<uint16_t> (Sign | (static_cast<uint32_t> (Exp) << 10) | (Mant >> 13));
+}
+
+float
+SrgbByteToLinear (uint8_t V)
+{
+  float S = static_cast<float> (V) / 255.0f;
+  return (S <= 0.04045f) ? (S / 12.92f) : std::pow ((S + 0.055f) / 1.055f, 2.4f);
+}
+
+uint8_t
+LinearToSrgbByte (float L)
+{
+  float C = std::min (std::max (L, 0.0f), 1.0f);
+  float S = (C <= 0.0031308f) ? (C * 12.92f) : (1.055f * std::pow (C, 1.0f / 2.4f) - 0.055f);
+  return static_cast<uint8_t> (std::min (std::max (static_cast<int> (std::lround (S * 255.0f)), 0), 255));
+}
+
+void
+DownsampleMipSlice2x2 (const uint8_t *Src, uint32_t SrcW, uint32_t SrcH, uint32_t SrcPitch, uint8_t *Dst, uint32_t DstW,
+                       uint32_t DstH, uint32_t DstPitch, AcAdreno::AcPixelFormat Fmt, uint32_t Bpp)
+{
+  using F      = AcAdreno::AcPixelFormat;
+  bool IsSrgb4 = (Fmt == F::BGRA8UnormSrgb) || (Fmt == F::RGBA8UnormSrgb);
+  bool IsU8Ch  = (Fmt == F::BGRA8Unorm) || (Fmt == F::RGBA8Unorm) || (Fmt == F::R8Unorm) || (Fmt == F::A8Unorm) ||
+                 (Fmt == F::RG8Unorm);
+
+  for (uint32_t y = 0u; y < DstH; ++y) {
+    uint32_t       Sy0  = std::min (y * 2u, SrcH - 1u);
+    uint32_t       Sy1  = std::min (y * 2u + 1u, SrcH - 1u);
+    const uint8_t *Row0 = Src + static_cast<size_t> (Sy0) * SrcPitch;
+    const uint8_t *Row1 = Src + static_cast<size_t> (Sy1) * SrcPitch;
+    uint8_t       *Out  = Dst + static_cast<size_t> (y) * DstPitch;
+
+    for (uint32_t x = 0u; x < DstW; ++x) {
+      uint32_t       Sx0 = std::min (x * 2u, SrcW - 1u);
+      uint32_t       Sx1 = std::min (x * 2u + 1u, SrcW - 1u);
+      const uint8_t *P00 = Row0 + static_cast<size_t> (Sx0) * Bpp;
+      const uint8_t *P10 = Row0 + static_cast<size_t> (Sx1) * Bpp;
+      const uint8_t *P01 = Row1 + static_cast<size_t> (Sx0) * Bpp;
+      const uint8_t *P11 = Row1 + static_cast<size_t> (Sx1) * Bpp;
+      uint8_t       *Dp  = Out + static_cast<size_t> (x) * Bpp;
+
+      if (IsU8Ch) {
+        for (uint32_t c = 0u; c < Bpp; ++c) {
+          Dp[c] = static_cast<uint8_t> ((static_cast<uint32_t> (P00[c]) + P10[c] + P01[c] + P11[c] + 2u) >> 2);
+        }
+      } else if (IsSrgb4) {
+        for (uint32_t c = 0u; c < 3u; ++c) {
+          float Avg = 0.25f * (SrgbByteToLinear (P00[c]) + SrgbByteToLinear (P10[c]) + SrgbByteToLinear (P01[c]) +
+                               SrgbByteToLinear (P11[c]));
+          Dp[c]     = LinearToSrgbByte (Avg);
+        }
+        Dp[3] = static_cast<uint8_t> ((static_cast<uint32_t> (P00[3]) + P10[3] + P01[3] + P11[3] + 2u) >> 2);
+      } else if (Fmt == F::RGBA16Float) {
+        uint16_t H00[4], H10[4], H01[4], H11[4], HOut[4];
+        std::memcpy (H00, P00, 8u);
+        std::memcpy (H10, P10, 8u);
+        std::memcpy (H01, P01, 8u);
+        std::memcpy (H11, P11, 8u);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+          float Avg = 0.25f * (HalfBitsToFloat (H00[c]) + HalfBitsToFloat (H10[c]) + HalfBitsToFloat (H01[c]) +
+                               HalfBitsToFloat (H11[c]));
+          HOut[c]   = FloatToHalfBitsLocal (Avg);
+        }
+        std::memcpy (Dp, HOut, 8u);
+      } else if ((Fmt == F::R32Float) || (Fmt == F::RGBA32Float)) {
+        uint32_t Ch = Bpp / 4u;
+        float    F00[4], F10[4], F01[4], F11[4], FOut[4];
+        std::memcpy (F00, P00, Bpp);
+        std::memcpy (F10, P10, Bpp);
+        std::memcpy (F01, P01, Bpp);
+        std::memcpy (F11, P11, Bpp);
+        for (uint32_t c = 0u; c < Ch; ++c) {
+          FOut[c] = 0.25f * (F00[c] + F10[c] + F01[c] + F11[c]);
+        }
+        std::memcpy (Dp, FOut, Bpp);
+      } else {
+        std::memcpy (Dp, P00, Bpp);
+      }
+    }
+  }
+}
 
 uint8_t *
 LockSurfaceOrCpu (IOSurfaceRef Surf, uint32_t Plane, bool ReadOnly, uint8_t *FallbackCpu, bool *OutLocked)
@@ -90,6 +213,45 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       }
       if (SrcLocked) {
         IOSurfaceUnlock (Op.SrcSurface, kIOSurfaceLockReadOnly, nullptr);
+      }
+      FlushOut (Op.DstHandle, Op.DstSize);
+      break;
+    }
+
+    case AcAdreno::AcCommandOpKind::HostGenerateMipmaps: {
+      if (!Op.MipGen || (Op.MipGen->MipCount <= 1u)) {
+        break;
+      }
+      FlushIn (Op.DstHandle, Op.DstSize);
+      bool     Locked = false;
+      uint8_t *Base   = LockSurfaceOrCpu (Op.DstSurface, Op.DstPlane, false, Op.DstCpuPtr, &Locked);
+      if (Base != nullptr) {
+        const auto &Mg = *Op.MipGen;
+        if (!Mg.Is3D) {
+          for (uint32_t Slice = 0u; Slice < Mg.ArraySlices; ++Slice) {
+            uint64_t SliceBase = static_cast<uint64_t> (Slice) * Mg.LayerSize;
+            for (uint32_t Lvl = 1u; Lvl < Mg.MipCount; ++Lvl) {
+              const auto &Sm = Mg.Levels[Lvl - 1u];
+              const auto &Dm = Mg.Levels[Lvl];
+              DownsampleMipSlice2x2 (Base + SliceBase + Sm.Offset, Sm.Width, Sm.Height, Sm.Pitch,
+                                     Base + SliceBase + Dm.Offset, Dm.Width, Dm.Height, Dm.Pitch, Mg.Format, Op.Bpp);
+            }
+          }
+        } else {
+          for (uint32_t Lvl = 1u; Lvl < Mg.MipCount; ++Lvl) {
+            const auto &Sm = Mg.Levels[Lvl - 1u];
+            const auto &Dm = Mg.Levels[Lvl];
+            for (uint32_t z = 0u; z < Dm.Depth; ++z) {
+              uint32_t Sz0 = std::min (z * 2u, Sm.Depth - 1u);
+              DownsampleMipSlice2x2 (Base + Sm.Offset + static_cast<uint64_t> (Sz0) * Sm.Size0, Sm.Width, Sm.Height,
+                                     Sm.Pitch, Base + Dm.Offset + static_cast<uint64_t> (z) * Dm.Size0, Dm.Width,
+                                     Dm.Height, Dm.Pitch, Mg.Format, Op.Bpp);
+            }
+          }
+        }
+      }
+      if (Locked) {
+        IOSurfaceUnlock (Op.DstSurface, 0, nullptr);
       }
       FlushOut (Op.DstHandle, Op.DstSize);
       break;

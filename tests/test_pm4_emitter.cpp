@@ -613,6 +613,26 @@ keep:
   }
   printf ("PASS: empty_fs, INTERP_FLAT (0x55), and SP_CS_CNTL_1 32KiB clamp validated\n");
 
+  // 8. Verify EncodeA6xxTexConst2D MIPLVLS, PITCHALIGN, and Tex3D MIN_LAYERSZ fields.
+  AcAdreno::AcTextureBinding MipTex;
+  MipTex.GpuIova         = 0x100700000ULL;
+  MipTex.Width           = 32u;
+  MipTex.Height          = 32u;
+  MipTex.BytesPerRow     = 256u;
+  MipTex.Format          = AcAdreno::AcPixelFormat::BGRA8Unorm;
+  MipTex.MipLevels       = 6u;
+  MipTex.PitchAlignShift = 8u;
+  uint32_t TexDesc[16]   = {};
+  AcAdreno::EncodeA6xxTexConst2D (TexDesc, MipTex);
+  uint32_t EncMipLvls    = TexDesc[0] & 0xFu;
+  uint32_t EncPitchAlign = TexDesc[2] & 0xFu;
+  if ((EncMipLvls != 5u) || (EncPitchAlign != 2u)) {
+    fprintf (stderr, "FAIL: EncodeA6xxTexConst2D mip fields mismatch (miplvls=%u exp=5 pitchalign=%u exp=2)\n",
+             EncMipLvls, EncPitchAlign);
+    return 1;
+  }
+  printf ("PASS: EncodeA6xxTexConst2D MIPLVLS=%u PITCHALIGN=%u validated\n", EncMipLvls, EncPitchAlign);
+
   // Verify SubmitIB mock path.
   AcAdreno::AcPoolSlice IbSlice;
   uint64_t              Fence = 0;

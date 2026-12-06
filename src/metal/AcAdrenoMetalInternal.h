@@ -32,6 +32,17 @@ struct AcTrackedBuffer {
   bool     Modified = false;
 };
 
+constexpr uint32_t kAcMaxMipLevels = 16u;
+
+struct AcMipLevelInfo {
+  uint64_t Offset = 0ULL;
+  uint32_t Width  = 1u;
+  uint32_t Height = 1u;
+  uint32_t Depth  = 1u;
+  uint32_t Pitch  = 64u;
+  uint32_t Size0  = 0u; // Single slice byte size at this level (used by 3D textures)
+};
+
 enum class AcCommandOpKind : uint8_t {
   GpuIb = 0,
   HostFillBuffer,
@@ -40,36 +51,48 @@ enum class AcCommandOpKind : uint8_t {
   HostCopyTexture,
   HostCopyBufferToTexture,
   HostCopyTextureToBuffer,
+  HostGenerateMipmaps,
   SignalEvent,
   WaitEvent,
 };
 
+struct AcMipGenDesc {
+  AcPixelFormat  Format      = AcPixelFormat::BGRA8Unorm;
+  uint32_t       MipCount    = 1u;
+  uint32_t       ArraySlices = 1u;
+  uint32_t       LayerSize   = 0u;
+  bool           Is3D        = false;
+  uint64_t       BaseOffset  = 0ULL;
+  AcMipLevelInfo Levels[kAcMaxMipLevels];
+};
+
 struct AcCommandOp {
-  AcCommandOpKind Kind         = AcCommandOpKind::GpuIb;
-  uint64_t        IbIova       = 0ULL;
-  uint32_t        IbDwords     = 0u;
-  uint32_t        SrcHandle    = 0u;
-  uint8_t        *SrcCpuPtr    = nullptr;
-  uint64_t        SrcSize      = 0ULL;
-  uint64_t        SrcOffset    = 0ULL;
-  uint32_t        SrcRowBytes  = 0u;
-  uint32_t        DstHandle    = 0u;
-  uint8_t        *DstCpuPtr    = nullptr;
-  uint64_t        DstSize      = 0ULL;
-  uint64_t        DstOffset    = 0ULL;
-  uint32_t        DstRowBytes  = 0u;
-  uint64_t        CopyBytes    = 0ULL;
-  uint32_t        CopyWidth    = 0u;
-  uint32_t        CopyHeight   = 0u;
-  uint32_t        Bpp          = 4u;
-  uint8_t         FillValue    = 0u;
-  uint32_t        FillPattern4 = 0u;
-  uint64_t        EventValue   = 0ULL;
-  IOSurfaceRef    SrcSurface   = nullptr;
-  IOSurfaceRef    DstSurface   = nullptr;
-  uint32_t        SrcPlane     = 0u;
-  uint32_t        DstPlane     = 0u;
-  id              EventObj     = nil;
+  AcCommandOpKind               Kind         = AcCommandOpKind::GpuIb;
+  uint64_t                      IbIova       = 0ULL;
+  uint32_t                      IbDwords     = 0u;
+  uint32_t                      SrcHandle    = 0u;
+  uint8_t                      *SrcCpuPtr    = nullptr;
+  uint64_t                      SrcSize      = 0ULL;
+  uint64_t                      SrcOffset    = 0ULL;
+  uint32_t                      SrcRowBytes  = 0u;
+  uint32_t                      DstHandle    = 0u;
+  uint8_t                      *DstCpuPtr    = nullptr;
+  uint64_t                      DstSize      = 0ULL;
+  uint64_t                      DstOffset    = 0ULL;
+  uint32_t                      DstRowBytes  = 0u;
+  uint64_t                      CopyBytes    = 0ULL;
+  uint32_t                      CopyWidth    = 0u;
+  uint32_t                      CopyHeight   = 0u;
+  uint32_t                      Bpp          = 4u;
+  uint8_t                       FillValue    = 0u;
+  uint32_t                      FillPattern4 = 0u;
+  uint64_t                      EventValue   = 0ULL;
+  IOSurfaceRef                  SrcSurface   = nullptr;
+  IOSurfaceRef                  DstSurface   = nullptr;
+  uint32_t                      SrcPlane     = 0u;
+  uint32_t                      DstPlane     = 0u;
+  id                            EventObj     = nil;
+  std::shared_ptr<AcMipGenDesc> MipGen;
 };
 
 AcPixelFormat      AcPixelFormatFromMtl (MTLPixelFormat Fmt);
@@ -157,11 +180,15 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 @property (readonly, nonatomic) uint64_t                backingSize;
 @property (readonly, nonatomic) uint32_t                bytesPerRow;
 @property (readonly, nonatomic) uint32_t                bytesPerImage;
+@property (readonly, nonatomic) uint32_t                pitchAlignShift;
+@property (readonly, nonatomic) uint32_t                min3dLayerSize;
 @property (readonly, nonatomic) AcAdreno::AcPixelFormat adrenoFormat;
 @property (readonly, nonatomic) AcAdreno::AcTextureType adrenoTextureType;
 @property (readonly, nonatomic) BOOL                    isSharedCoherent;
 
 - (void)getAdrenoSwizzle:(uint8_t[4])outSwizzle;
+- (AcAdreno::AcMipLevelInfo)mipLevelInfo:(NSUInteger)level;
+- (uint64_t)byteOffsetForLevel:(NSUInteger)level slice:(NSUInteger)slice;
 
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device
