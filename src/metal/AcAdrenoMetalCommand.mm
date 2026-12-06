@@ -434,13 +434,19 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
           }
           uint64_t Fence = 0ULL;
           bool     Ok    = false;
+          uint32_t Kr    = 0u;
           {
             std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
             Ok = [_device kmd]->SubmitIBs (Batch.data (), static_cast<uint32_t> (Batch.size ()), WaitAfter, &Fence);
+            if (!Ok) {
+              Kr = [_device kmd]->LastError ();
+            }
           }
           Batch.clear ();
           if (!Ok) {
-            ExecErr = AcAdreno::AcMakeMetalError (10, "AcQcomAdreno SubmitIBs failed");
+            char Msg[80];
+            std::snprintf (Msg, sizeof (Msg), "AcQcomAdreno SubmitIBs failed (kr=0x%08x)", Kr);
+            ExecErr = AcAdreno::AcMakeMetalError (10, Msg);
             return false;
           }
           LastFence = Fence;
@@ -544,13 +550,19 @@ ExecuteHostBlitOp (AcAdrenoMetalDevice *Device, const AcAdreno::AcCommandOp &Op)
       }
       uint64_t Fence = 0ULL;
       bool     Ok    = false;
+      uint32_t Kr    = 0u;
       {
         std::lock_guard<std::mutex> Lock ([_device kmdMutex]);
         Ok = [_device kmd]->SubmitIBs (Batch.data (), static_cast<uint32_t> (Batch.size ()), WaitAfter, &Fence);
+        if (!Ok) {
+          Kr = [_device kmd]->LastError ();
+        }
       }
       Batch.clear ();
       if (!Ok) {
-        SubmitErr = AcAdreno::AcMakeMetalError (10, "AcQcomAdreno SubmitIBs failed");
+        char Msg[80];
+        std::snprintf (Msg, sizeof (Msg), "AcQcomAdreno SubmitIBs failed (kr=0x%08x)", Kr);
+        SubmitErr = AcAdreno::AcMakeMetalError (10, Msg);
         return false;
       }
       LastFence = Fence;

@@ -1781,11 +1781,7 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor
 {
-  char Detail[64];
-  std::snprintf (Detail, sizeof (Detail), "size=%lu",
-                 static_cast<unsigned long> ((descriptor != nil) ? descriptor.size : 0u));
-  [self logGapOnce:"device.newHeap" detail:Detail];
-  return nil;
+  return [[AcAdrenoMetalHeap alloc] initWithDevice:self descriptor:descriptor];
 }
 
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options

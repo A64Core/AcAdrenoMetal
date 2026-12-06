@@ -92,6 +92,10 @@ public:
   {
     return mOfflineMock;
   }
+  uint32_t LastError () const
+  {
+    return mLastError;
+  }
 
   bool GetInfo (AcAdrenoDeviceInfo *OutInfo) const;
   bool AllocBuffer (size_t Size, bool Uncached, AcGpuBuffer *OutBuf);
@@ -112,6 +116,7 @@ private:
   uint32_t           mMockHandle  = 1u;
   uint64_t           mMockIova    = 0x0000000100000000ULL;
   uint64_t           mMockFence   = 0u;
+  uint32_t           mLastError   = 0u;
 
   struct MockAlloc {
     uint32_t Handle = 0;

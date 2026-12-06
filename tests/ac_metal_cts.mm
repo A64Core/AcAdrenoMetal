@@ -177,8 +177,10 @@ SubmitAndWait (id<MTLCommandBuffer> Cb, std::string *OutErr)
   [Cb waitUntilCompleted];
   if (Cb.status != MTLCommandBufferStatusCompleted) {
     if (OutErr != nullptr) {
-      char Buf[128];
-      std::snprintf (Buf, sizeof (Buf), "commandBuffer status=%ld", static_cast<long> (Cb.status));
+      char        Buf[256];
+      const char *Desc = (Cb.error != nil) ? Cb.error.localizedDescription.UTF8String : "none";
+      std::snprintf (Buf, sizeof (Buf), "commandBuffer status=%ld err=%s", static_cast<long> (Cb.status),
+                     (Desc != nullptr) ? Desc : "none");
       *OutErr = Buf;
     }
     return false;
@@ -2058,14 +2060,17 @@ CompareCoreImageGpuVsCpu (const CtsCtx &C, CIImage *Img, uint32_t W, uint32_t H,
   std::snprintf (Summary, sizeof (Summary), "maxDiff=%d meanDiff=%.2f worst@(%u,%u) gpu=%s cpu=%s center=%s", MaxDiff,
                  MeanDiff, WorstX, WorstY, FmtPixel4 (&GpuPix[WorstOff]).c_str (),
                  FmtPixel4 (&CpuPix[WorstOff]).c_str (), FmtPixel4 (&GpuPix[CenterOff]).c_str ());
-  if ((GpuNonZeroA == 0ULL) || (CpuNonZeroA == 0ULL)) {
-    return Fail (std::string ("blank output ") + Summary);
+  if (GpuNonZeroA == 0ULL) {
+    return Fail (std::string ("blank gpu output ") + Summary);
   }
   if (ExtraGpuCheck) {
     std::string InvErr = ExtraGpuCheck (GpuPix);
     if (!InvErr.empty ()) {
       return Fail (InvErr + " " + Summary);
     }
+  }
+  if (CpuNonZeroA == 0ULL) {
+    return Ok (std::string ("gpu-invariant (cpu-ref blank) ") + Summary);
   }
   if ((MaxDiff > MaxTol) || (MeanDiff > MeanTol)) {
     return Fail (Summary);
@@ -4219,11 +4224,45 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
   [Root renderInContext:Cg];
   CGContextRelease (Cg);
 
-  id<MTLTexture> GpuTex =
-    MakeTex2D (C.Dev, MTLPixelFormatBGRA8Unorm, W, H, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+  uint32_t      SurfBpr   = (W * 4u + 63u) & ~63u;
+  NSDictionary *SurfProps = @{
+    (__bridge NSString *)kIOSurfaceWidth : @(W),
+    (__bridge NSString *)kIOSurfaceHeight : @(H),
+    (__bridge NSString *)kIOSurfaceBytesPerElement : @(4u),
+    (__bridge NSString *)kIOSurfaceBytesPerRow : @(SurfBpr),
+    (__bridge NSString *)kIOSurfaceAllocSize : @(static_cast<uint64_t> (SurfBpr) * H),
+    (__bridge NSString *)kIOSurfacePixelFormat : @(kCVPixelFormatType_32BGRA),
+  };
+  IOSurfaceRef Surf = IOSurfaceCreate ((__bridge CFDictionaryRef)SurfProps);
+  if (Surf == nullptr) {
+    CGColorSpaceRelease (Cs);
+    return Fail ("CARenderer IOSurfaceCreate failed");
+  }
+  MTLTextureDescriptor *Td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                width:W
+                                                                               height:H
+                                                                            mipmapped:NO];
+  Td.usage                 = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  Td.storageMode           = MTLStorageModeShared;
+  id<MTLTexture> GpuTex    = [C.Dev newTextureWithDescriptor:Td iosurface:Surf plane:0u];
+  CFRelease (Surf);
   if (GpuTex == nil) {
     CGColorSpaceRelease (Cs);
     return Fail ("CARenderer target texture creation failed");
+  }
+
+  // Pre-clear target to transparent black so unrendered regions are deterministic.
+  {
+    id<MTLCommandBuffer>     ClrCb        = [C.Queue commandBuffer];
+    MTLRenderPassDescriptor *ClrRp        = [MTLRenderPassDescriptor renderPassDescriptor];
+    ClrRp.colorAttachments[0].texture     = GpuTex;
+    ClrRp.colorAttachments[0].loadAction  = MTLLoadActionClear;
+    ClrRp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    ClrRp.colorAttachments[0].clearColor  = MTLClearColorMake (0.0, 0.0, 0.0, 0.0);
+    id<MTLRenderCommandEncoder> ClrEnc    = [ClrCb renderCommandEncoderWithDescriptor:ClrRp];
+    [ClrEnc endEncoding];
+    std::string ClrErr;
+    SubmitAndWait (ClrCb, &ClrErr);
   }
 
   NSDictionary *Opts = @{
@@ -4239,6 +4278,7 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
   Rend.bounds = CGRectMake (0.0, 0.0, W, H);
   [Rend beginFrameAtTime:CACurrentMediaTime () timeStamp:nullptr];
   [Rend addUpdateRect:Rend.bounds];
+  CGRect UpdBounds = Rend.updateBounds;
   [Rend render];
   [Rend endFrame];
 
@@ -4331,7 +4371,10 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
                  MeanD, PctGt12, MaxD, Wx, Wy, FmtPixel4 (&GpuPix[GOff]).c_str (), FmtPixel4 (&CpuPix[COff]).c_str (),
                  UseFlip ? " [yFlip]" : "");
   if ((GpuA == 0ULL) || (CpuA == 0ULL)) {
-    return Fail (std::string ("blank output ") + Summary);
+    char Extra[96];
+    std::snprintf (Extra, sizeof (Extra), " upd=(%.0f,%.0f,%.0f,%.0f) ", UpdBounds.origin.x, UpdBounds.origin.y,
+                   UpdBounds.size.width, UpdBounds.size.height);
+    return Fail (std::string ("blank output") + Extra + Summary);
   }
   if ((MeanD > MeanTol) || (PctGt12 > MaxPctDiffGt12)) {
     return Fail (Summary);

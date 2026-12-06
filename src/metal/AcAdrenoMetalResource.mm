@@ -26,6 +26,8 @@
   MTLPurgeableState     _purgeableState;
   NSUInteger            _protectionOptions;
   int                   _responsibleProcess;
+  id<MTLHeap>           _heap;
+  NSUInteger            _heapOffset;
   void                 *_noCopyPointer;
   void (^_deallocator) (void *pointer, NSUInteger length);
 }
@@ -171,14 +173,20 @@
   return Prev;
 }
 
+- (void)setHeap:(id<MTLHeap>)heap offset:(NSUInteger)offset
+{
+  _heap       = heap;
+  _heapOffset = offset;
+}
+
 - (id<MTLHeap>)heap
 {
-  return nil;
+  return _heap;
 }
 
 - (NSUInteger)heapOffset
 {
-  return 0u;
+  return _heapOffset;
 }
 
 - (void)makeAliasable
@@ -398,6 +406,8 @@
   AcAdreno::AcTextureType   _adrenoTextureType;
   NSUInteger                _protectionOptions;
   int                       _responsibleProcess;
+  id<MTLHeap>               _heap;
+  NSUInteger                _heapOffset;
 }
 
 + (void)load
@@ -1105,14 +1115,20 @@
   return Prev;
 }
 
+- (void)setHeap:(id<MTLHeap>)heap offset:(NSUInteger)offset
+{
+  _heap       = heap;
+  _heapOffset = offset;
+}
+
 - (id<MTLHeap>)heap
 {
-  return nil;
+  return (_parentTexture != nil) ? _parentTexture.heap : _heap;
 }
 
 - (NSUInteger)heapOffset
 {
-  return 0u;
+  return (_parentTexture != nil) ? _parentTexture.heapOffset : _heapOffset;
 }
 
 - (void)makeAliasable
@@ -1763,6 +1779,212 @@
 - (id<MTLDevice>)device
 {
   return _device;
+}
+
+- (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector
+{
+  NSMethodSignature *Sig = [super methodSignatureForSelector:aSelector];
+  return (Sig != nil) ? Sig : AcAdreno::AcFallbackMethodSignature (self.class, aSelector);
+}
+
+- (void)forwardInvocation:(NSInvocation *)anInvocation
+{
+  AcAdreno::AcHandleUnhandledInvocation (_device, self, anInvocation);
+}
+
+@end
+
+// ============================================================================
+// AcAdrenoMetalHeap
+// ============================================================================
+
+@implementation AcAdrenoMetalHeap {
+  AcAdrenoMetalDevice  *_device;
+  NSUInteger            _size;
+  MTLStorageMode        _storageMode;
+  MTLCPUCacheMode       _cpuCacheMode;
+  MTLHazardTrackingMode _hazardTrackingMode;
+  MTLResourceOptions    _resourceOptions;
+  MTLHeapType           _type;
+  MTLPurgeableState     _purgeableState;
+  NSUInteger            _protectionOptions;
+  std::atomic<uint64_t> _usedSize;
+}
+
++ (void)load
+{
+  AcAttachRuntimeProtocol (self, "MTLHeapSPI");
+}
+
+- (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLHeapDescriptor *)descriptor
+{
+  if ((device == nil) || (descriptor == nil)) {
+    return nil;
+  }
+  self = [super init];
+  if (self == nil) {
+    return nil;
+  }
+  _device             = device;
+  _size               = std::max<NSUInteger> (descriptor.size, 64u);
+  _storageMode        = descriptor.storageMode;
+  _cpuCacheMode       = descriptor.cpuCacheMode;
+  _hazardTrackingMode = descriptor.hazardTrackingMode;
+  _resourceOptions    = descriptor.resourceOptions;
+  _type               = descriptor.type;
+  _purgeableState     = MTLPurgeableStateNonVolatile;
+  _protectionOptions  = 0u;
+  _usedSize.store (0ULL);
+  return self;
+}
+
+- (id<MTLDevice>)device
+{
+  return _device;
+}
+
+- (MTLStorageMode)storageMode
+{
+  return _storageMode;
+}
+
+- (MTLCPUCacheMode)cpuCacheMode
+{
+  return _cpuCacheMode;
+}
+
+- (MTLHazardTrackingMode)hazardTrackingMode
+{
+  return _hazardTrackingMode;
+}
+
+- (MTLResourceOptions)resourceOptions
+{
+  return _resourceOptions;
+}
+
+- (MTLResourceOptions)unfilteredResourceOptions
+{
+  return _resourceOptions;
+}
+
+- (NSUInteger)protectionOptions
+{
+  return _protectionOptions;
+}
+
+- (MTLHeapType)type
+{
+  return _type;
+}
+
+- (NSUInteger)size
+{
+  return _size;
+}
+
+- (NSUInteger)usedSize
+{
+  return static_cast<NSUInteger> (std::min<uint64_t> (_usedSize.load (), static_cast<uint64_t> (_size)));
+}
+
+- (NSUInteger)currentAllocatedSize
+{
+  return _size;
+}
+
+- (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
+{
+  NSUInteger Align = std::max<NSUInteger> (alignment, 64u);
+  NSUInteger Used  = self.usedSize;
+  NSUInteger Cur   = (Used + Align - 1u) & ~(Align - 1u);
+  return (Cur < _size) ? (_size - Cur) : 0u;
+}
+
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
+{
+  MTLPurgeableState Prev = _purgeableState;
+  if (state != MTLPurgeableStateKeepCurrent) {
+    _purgeableState = state;
+  }
+  return Prev;
+}
+
+- (BOOL)isPurgeable
+{
+  return (_purgeableState != MTLPurgeableStateNonVolatile);
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options offset:(NSUInteger)offset
+{
+  MTLResourceOptions   EffOpts = (options != 0u) ? options : _resourceOptions;
+  AcAdrenoMetalBuffer *Buf     = [[AcAdrenoMetalBuffer alloc] initWithDevice:_device
+                                                                      length:length
+                                                                     options:EffOpts
+                                                                initialBytes:nullptr];
+  if (Buf != nil) {
+    [Buf setHeap:self offset:offset];
+    uint64_t End = static_cast<uint64_t> (offset) + static_cast<uint64_t> (Buf.allocatedSize);
+    uint64_t Cur = _usedSize.load ();
+    while ((End > Cur) && !_usedSize.compare_exchange_weak (Cur, End)) {
+    }
+  }
+  return Buf;
+}
+
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
+{
+  uint64_t AlignedLen = (static_cast<uint64_t> (std::max<NSUInteger> (length, 1u)) + 63ULL) & ~63ULL;
+  uint64_t Off        = _usedSize.fetch_add (AlignedLen);
+  return [self newBufferWithLength:length options:options offset:static_cast<NSUInteger> (Off)];
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor offset:(NSUInteger)offset
+{
+  AcAdrenoMetalTexture *Tex = [[AcAdrenoMetalTexture alloc] initWithDevice:_device descriptor:descriptor];
+  if (Tex != nil) {
+    [Tex setHeap:self offset:offset];
+    uint64_t End = static_cast<uint64_t> (offset) + static_cast<uint64_t> (Tex.allocatedSize);
+    uint64_t Cur = _usedSize.load ();
+    while ((End > Cur) && !_usedSize.compare_exchange_weak (Cur, End)) {
+    }
+  }
+  return Tex;
+}
+
+- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+{
+  MTLSizeAndAlign Sa  = [_device heapTextureSizeAndAlignWithDescriptor:descriptor];
+  uint64_t        Sz  = (static_cast<uint64_t> (std::max<NSUInteger> (Sa.size, 64u)) + 63ULL) & ~63ULL;
+  uint64_t        Off = _usedSize.fetch_add (Sz);
+  return [self newTextureWithDescriptor:descriptor offset:static_cast<NSUInteger> (Off)];
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size
+{
+  (void)size;
+  return nil;
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+{
+  (void)descriptor;
+  return nil;
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size offset:(NSUInteger)offset
+{
+  (void)size;
+  (void)offset;
+  return nil;
+}
+
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                                                                offset:(NSUInteger)offset
+{
+  (void)descriptor;
+  (void)offset;
+  return nil;
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector

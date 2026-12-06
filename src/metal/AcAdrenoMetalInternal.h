@@ -112,6 +112,7 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
 
 @class AcAdrenoMetalBuffer;
 @class AcAdrenoMetalTexture;
+@class AcAdrenoMetalHeap;
 @class AcAdrenoMetalSamplerState;
 @class AcAdrenoMetalDepthStencilState;
 @class AcAdrenoMetalRenderPipelineState;
@@ -169,6 +170,7 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
                   initialBytes:(const void *)bytes
                  noCopyPointer:(void *)noCopyPointer
                    deallocator:(void (^) (void *pointer, NSUInteger length))deallocator;
+- (void)setHeap:(id<MTLHeap>)heap offset:(NSUInteger)offset;
 
 @end
 
@@ -213,6 +215,13 @@ void               AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvoc
                             levels:(NSRange)levelRange
                             slices:(NSRange)sliceRange
                            swizzle:(MTLTextureSwizzleChannels)swizzle;
+- (void)setHeap:(id<MTLHeap>)heap offset:(NSUInteger)offset;
+
+@end
+
+@interface AcAdrenoMetalHeap : _MTLObjectWithLabel <MTLHeap>
+
+- (instancetype)initWithDevice:(AcAdrenoMetalDevice *)device descriptor:(MTLHeapDescriptor *)descriptor;
 
 @end
 

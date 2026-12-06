@@ -324,6 +324,7 @@ AcAdrenoKmd::SubmitIBs (const AcAdrenoIbEntry *Entries, uint32_t Count, bool Wai
   size_t             OutSz = sizeof (Resp);
   kern_return_t Kr = IOConnectCallStructMethod (static_cast<io_connect_t> (mConnect), kAcAdrenoMethodSubmitIBs, &Req,
                                                 sizeof (Req), &Resp, &OutSz);
+  mLastError       = static_cast<uint32_t> (Kr);
   if ((Kr != KERN_SUCCESS) || (OutSz < sizeof (Resp))) {
     return false;
   }
