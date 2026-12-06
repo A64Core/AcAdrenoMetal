@@ -135,6 +135,9 @@ ParseSystemValueTag (const std::string &Tag)
   if (Tag == "air.threadgroups_per_grid") {
     return AcSystemValue::ThreadgroupsPerGrid;
   }
+  if (Tag == "air.threads_per_grid") {
+    return AcSystemValue::ThreadsPerGrid;
+  }
   if (Tag == "air.thread_index_in_threadgroup") {
     return AcSystemValue::ThreadIndexInThreadgroup;
   }

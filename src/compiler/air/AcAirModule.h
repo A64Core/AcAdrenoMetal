@@ -50,6 +50,7 @@ enum class AcSystemValue : uint8_t {
   ThreadgroupPositionInGrid,
   ThreadsPerThreadgroup,
   ThreadgroupsPerGrid,
+  ThreadsPerGrid,
   ThreadIndexInThreadgroup,
   ThreadIndexInSimdgroup,
   SimdgroupIndexInThreadgroup,

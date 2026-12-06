@@ -738,7 +738,7 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
             break;
           case AcSystemValue::ThreadsPerGrid:
             // Stored in ir3 CS driver params vec4[1].xyz (base_workgroup_id slot, unused by Metal).
-            SvDef = ResizeVec (nir_load_base_workgroup_id (&mB), Comps);
+            SvDef = ResizeVec (nir_load_base_workgroup_id (&mB, 32u), Comps);
             if (Bits != 32u) {
               SvDef = nir_u2uN (&mB, SvDef, Bits);
             }
