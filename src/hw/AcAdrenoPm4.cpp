@@ -2555,15 +2555,20 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       uint32_t InterpModes[8] = {};
       for (const auto &In : Fs.Inputs) {
         if (!In.SysVal && In.Bary) {
-          auto                  It       = FsSlotInfo.find (In.Slot);
-          bool                  Exported = (It != FsSlotInfo.end ()) && It->second.Exported;
-          enum a6xx_interp_mode Mode     = !Exported ? INTERP_ZERO : (In.Flat ? INTERP_FLAT : INTERP_SMOOTH);
-          if (Mode != INTERP_SMOOTH) {
+          auto     It       = FsSlotInfo.find (In.Slot);
+          bool     Exported = (It != FsSlotInfo.end ()) && It->second.Exported;
+          uint32_t Mode     = static_cast<uint32_t> (INTERP_SMOOTH);
+          if (!Exported) {
+            Mode = static_cast<uint32_t> (INTERP_ZERO);
+          } else if (In.Flat) {
+            Mode = static_cast<uint32_t> (INTERP_FLAT);
+          }
+          if (Mode != static_cast<uint32_t> (INTERP_SMOOTH)) {
             uint32_t Loc = static_cast<uint32_t> (In.InLoc);
             for (uint32_t c = 0; c < 4u; ++c) {
               if ((In.CompMask & (1u << c)) != 0u) {
                 if (Loc < 128u) {
-                  InterpModes[Loc / 16u] |= (static_cast<uint32_t> (Mode) << ((Loc % 16u) * 2u));
+                  InterpModes[Loc / 16u] |= (Mode << ((Loc % 16u) * 2u));
                 }
                 ++Loc;
               }
