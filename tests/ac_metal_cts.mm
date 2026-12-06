@@ -4199,6 +4199,20 @@ TestK6_Compute3DAtomicsSimdBufTex (const CtsCtx &C)
 // Suite L: Real CoreAnimation (CARenderer Metal GPU vs Pure CPU CoreGraphics)
 // ============================================================================
 
+static void
+MarkLayerTreeNeedsDisplay (CALayer *Layer)
+{
+  if (Layer == nil) {
+    return;
+  }
+  if (Layer.contents == nil) {
+    [Layer setNeedsDisplay];
+  }
+  for (CALayer *Sub in Layer.sublayers) {
+    MarkLayerTreeNeedsDisplay (Sub);
+  }
+}
+
 static TestResult
 CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32_t H, double MeanTol,
                               double MaxPctDiffGt12)
@@ -4242,7 +4256,9 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
                                                                                 width:W
                                                                                height:H
                                                                             mipmapped:NO];
-  Td.usage                 = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+  MTLTextureUsage TexUsage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                             MTLTextureUsagePixelFormatView;
+  Td.usage                 = TexUsage;
   Td.storageMode           = MTLStorageModeShared;
   id<MTLTexture> GpuTex    = [C.Dev newTextureWithDescriptor:Td iosurface:Surf plane:0u];
   CFRelease (Surf);
@@ -4251,14 +4267,14 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
     return Fail ("CARenderer target texture creation failed");
   }
 
-  // Pre-clear target to transparent black so unrendered regions are deterministic.
+  // Pre-clear target to a zero-alpha sentinel (17, 34, 51, 0) so we can tell if CARenderer touched GpuTex at all.
   {
     id<MTLCommandBuffer>     ClrCb        = [C.Queue commandBuffer];
     MTLRenderPassDescriptor *ClrRp        = [MTLRenderPassDescriptor renderPassDescriptor];
     ClrRp.colorAttachments[0].texture     = GpuTex;
     ClrRp.colorAttachments[0].loadAction  = MTLLoadActionClear;
     ClrRp.colorAttachments[0].storeAction = MTLStoreActionStore;
-    ClrRp.colorAttachments[0].clearColor  = MTLClearColorMake (0.0, 0.0, 0.0, 0.0);
+    ClrRp.colorAttachments[0].clearColor  = MTLClearColorMake (17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0, 0.0);
     id<MTLRenderCommandEncoder> ClrEnc    = [ClrCb renderCommandEncoderWithDescriptor:ClrRp];
     [ClrEnc endEncoding];
     std::string ClrErr;
@@ -4276,11 +4292,22 @@ CompareCoreAnimationGpuVsCpu (const CtsCtx &C, CALayer *Root, uint32_t W, uint32
   }
   Rend.layer  = Root;
   Rend.bounds = CGRectMake (0.0, 0.0, W, H);
+  // Flush CATransaction AFTER attaching Root to CARenderer so the render tree commits to Rend's CAContext.
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  Root.frame = CGRectMake (0.0, 0.0, W, H);
+  MarkLayerTreeNeedsDisplay (Root);
+  [Root layoutIfNeeded];
+  [CATransaction commit];
+  [CATransaction flush];
+  CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.005, false);
+
   [Rend beginFrameAtTime:CACurrentMediaTime () timeStamp:nullptr];
   [Rend addUpdateRect:Rend.bounds];
   CGRect UpdBounds = Rend.updateBounds;
   [Rend render];
   [Rend endFrame];
+  CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.005, false);
 
   std::string          Err;
   id<MTLCommandBuffer> SyncCb = [C.Queue commandBuffer];
