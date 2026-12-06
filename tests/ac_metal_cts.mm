@@ -2020,15 +2020,23 @@ CompareCoreImageGpuVsCpu (const CtsCtx &C, CIImage *Img, uint32_t W, uint32_t H,
   [CpuCtx render:Img toBitmap:CpuPix.data () rowBytes:(W * 4u) bounds:Bounds format:kCIFormatRGBA8 colorSpace:Cs];
   CGColorSpaceRelease (Cs);
 
-  int      MaxDiff   = 0;
-  uint64_t SumDiff   = 0ULL;
-  uint32_t WorstX    = 0u;
-  uint32_t WorstY    = 0u;
-  uint32_t WorstOff  = 0u;
-  size_t   TotalChan = static_cast<size_t> (W) * H * 4u;
+  int      MaxDiff     = 0;
+  uint64_t SumDiff     = 0ULL;
+  uint64_t GpuNonZeroA = 0ULL;
+  uint64_t CpuNonZeroA = 0ULL;
+  uint32_t WorstX      = 0u;
+  uint32_t WorstY      = 0u;
+  uint32_t WorstOff    = 0u;
+  size_t   TotalChan   = static_cast<size_t> (W) * H * 4u;
   for (uint32_t y = 0; y < H; ++y) {
     for (uint32_t x = 0; x < W; ++x) {
       size_t O = (y * W + x) * 4u;
+      if (GpuPix[O + 3u] != 0u) {
+        ++GpuNonZeroA;
+      }
+      if (CpuPix[O + 3u] != 0u) {
+        ++CpuNonZeroA;
+      }
       for (size_t c = 0; c < 4u; ++c) {
         int D = std::abs (static_cast<int> (GpuPix[O + c]) - static_cast<int> (CpuPix[O + c]));
         SumDiff += static_cast<uint64_t> (D);
@@ -2041,10 +2049,15 @@ CompareCoreImageGpuVsCpu (const CtsCtx &C, CIImage *Img, uint32_t W, uint32_t H,
       }
     }
   }
-  double MeanDiff = static_cast<double> (SumDiff) / static_cast<double> (TotalChan);
-  char   Summary[160];
-  std::snprintf (Summary, sizeof (Summary), "maxDiff=%d meanDiff=%.2f worst@(%u,%u) gpu=%s cpu=%s", MaxDiff, MeanDiff,
-                 WorstX, WorstY, FmtPixel4 (&GpuPix[WorstOff]).c_str (), FmtPixel4 (&CpuPix[WorstOff]).c_str ());
+  double MeanDiff  = static_cast<double> (SumDiff) / static_cast<double> (TotalChan);
+  size_t CenterOff = ((H / 2u) * W + (W / 2u)) * 4u;
+  char   Summary[192];
+  std::snprintf (Summary, sizeof (Summary), "maxDiff=%d meanDiff=%.2f worst@(%u,%u) gpu=%s cpu=%s center=%s", MaxDiff,
+                 MeanDiff, WorstX, WorstY, FmtPixel4 (&GpuPix[WorstOff]).c_str (),
+                 FmtPixel4 (&CpuPix[WorstOff]).c_str (), FmtPixel4 (&GpuPix[CenterOff]).c_str ());
+  if ((GpuNonZeroA == 0ULL) || (CpuNonZeroA == 0ULL)) {
+    return Fail (std::string ("blank output ") + Summary);
+  }
   if ((MaxDiff > MaxTol) || (MeanDiff > MeanTol)) {
     return Fail (Summary);
   }

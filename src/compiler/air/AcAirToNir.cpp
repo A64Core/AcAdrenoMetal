@@ -1406,12 +1406,12 @@ bool
 AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRef Name, std::string *OutError)
 {
   // Signatures:
-  // air.sample_texture_2d.*(tex, samp, <2 x float> coord, i1 offset_en, <2 x i32> offset, i1 lod_clamp_en, float lod, float min_lod, i32 lod_mode)
-  // air.sample_texture_1d.*(tex, samp, float coord, i1 offset_en, i32 offset, i1 lod_clamp_en, float lod, float min_lod, i32 lod_mode)
-  // air.sample_texture_1d_array.*(tex, samp, float coord, i32 layer, i1 offset_en, i32 offset, i1 lod_clamp_en, float lod, float min_lod, i32 lod_mode)
+  // air.sample_texture_2d.*(tex, samp, <2 x float> coord, i1 offset_en, <2 x i32> offset, i1 is_explicit_lod, float lod_or_bias, float min_lod, i32 ...)
+  // air.sample_texture_1d.*(tex, samp, float coord, i1 offset_en, i32 offset, i1 is_explicit_lod, float lod_or_bias, float min_lod, i32 ...)
+  // air.sample_texture_1d_array.*(tex, samp, float coord, i32 layer, i1 offset_en, i32 offset, i1 is_explicit_lod, float lod_or_bias, ...)
   // air.sample_texture_2d_array.*(tex, samp, <2 x float> coord, i32 layer, ...)
   // air.sample_texture_3d.*(tex, samp, <3 x float> coord, ...)
-  // air.sample_texture_cube.*(tex, samp, <3 x float> coord, ...)
+  // air.sample_texture_cube.*(tex, samp, <3 x float> coord, i1 is_explicit_lod, float lod_or_bias, ...)
   if (Call.arg_size () < 3u) {
     SetErr (OutError, "Too few operands for texture sample: " + Name.str ());
     return false;
@@ -1440,6 +1440,11 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
     NextArg  = 4u;
   } else if (Name.contains ("texture_3d")) {
     Dim = GLSL_SAMPLER_DIM_3D;
+  } else if (Name.contains ("texture_cube_array")) {
+    Dim      = GLSL_SAMPLER_DIM_CUBE;
+    IsArray  = true;
+    LayerArg = 3u;
+    NextArg  = 4u;
   } else if (Name.contains ("texture_cube")) {
     Dim = GLSL_SAMPLER_DIM_CUBE;
   }
@@ -1451,25 +1456,56 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
       Coord = nir_vec2 (&mB, Coord, Layer);
     } else if (Coord->num_components == 2u) {
       Coord = nir_vec3 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), Layer);
+    } else if (Coord->num_components == 3u) {
+      Coord =
+        nir_vec4 (&mB, nir_channel (&mB, Coord, 0u), nir_channel (&mB, Coord, 1u), nir_channel (&mB, Coord, 2u), Layer);
     }
   }
 
-  // Determine LOD mode (last integer argument if constant: 0=implicit, 1=bias, 2=level).
+  // Apple AIR encodes sample LOD control as an i1 is_explicit_lod flag immediately before the first
+  // scalar float argument (level(lod) when true, bias(b) when false and non-zero, implicit otherwise).
   // Vertex and compute shaders have no implicit derivatives -> force explicit LOD 0.
-  nir_texop TexOp  = (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment) ? nir_texop_tex : nir_texop_txl;
-  nir_def  *LodVal = nullptr;
+  nir_texop TexOp         = (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment) ? nir_texop_tex : nir_texop_txl;
+  nir_def  *LodVal        = nullptr;
+  unsigned  LodValArgIdx  = Call.arg_size ();
+  unsigned  LodFlagArgIdx = Call.arg_size ();
 
-  unsigned LodModeArgIdx = NextArg + 5u;
-  unsigned LodValArgIdx  = NextArg + 3u;
-  if (LodModeArgIdx < Call.arg_size ()) {
-    if (auto *ModeCi = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (LodModeArgIdx))) {
-      uint64_t Mode = ModeCi->getZExtValue ();
-      if (Mode == 1u) {
-        TexOp  = nir_texop_txb;
-        LodVal = GetDef (Call.getArgOperand (LodValArgIdx));
-      } else if (Mode == 2u) {
+  for (unsigned i = NextArg; i < Call.arg_size (); ++i) {
+    if (Call.getArgOperand (i)->getType ()->isFloatingPointTy ()) {
+      LodValArgIdx = i;
+      break;
+    }
+  }
+  if ((LodValArgIdx < Call.arg_size ()) && (LodValArgIdx > NextArg)) {
+    llvm::Value *FlagVal = Call.getArgOperand (LodValArgIdx - 1u);
+    if (FlagVal->getType ()->isIntegerTy (1u)) {
+      LodFlagArgIdx      = LodValArgIdx - 1u;
+      bool IsExplicitLod = true;
+      if (auto *FlagCi = llvm::dyn_cast<llvm::ConstantInt> (FlagVal)) {
+        IsExplicitLod = !FlagCi->isZero ();
+      }
+      llvm::Value *RawLod  = Call.getArgOperand (LodValArgIdx);
+      bool         IsZeroF = false;
+      if (auto *Cfp = llvm::dyn_cast<llvm::ConstantFP> (RawLod)) {
+        IsZeroF = Cfp->isZero ();
+      } else if (auto *C = llvm::dyn_cast<llvm::Constant> (RawLod)) {
+        IsZeroF = C->isNullValue ();
+      }
+
+      if (IsExplicitLod) {
+        nir_def *Def = GetDef (RawLod);
+        if (Def->bit_size != 32u) {
+          Def = nir_f2f32 (&mB, Def);
+        }
         TexOp  = nir_texop_txl;
-        LodVal = GetDef (Call.getArgOperand (LodValArgIdx));
+        LodVal = Def;
+      } else if (!IsZeroF && (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment)) {
+        nir_def *Def = GetDef (RawLod);
+        if (Def->bit_size != 32u) {
+          Def = nir_f2f32 (&mB, Def);
+        }
+        TexOp  = nir_texop_txb;
+        LodVal = Def;
       }
     }
   }
@@ -1477,12 +1513,16 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
     LodVal = nir_imm_float (&mB, 0.0f);
   }
 
-  // Optional constant texel offset when offset_enable is constant true.
+  // Optional constant texel offset when offset_enable is constant true (1D/2D/3D only, non-zero).
   nir_def *OffsetDef = nullptr;
-  if (NextArg + 1u < Call.arg_size ()) {
-    if (auto *OffEn = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (NextArg))) {
-      if (!OffEn->isZero ()) {
-        OffsetDef = GetDef (Call.getArgOperand (NextArg + 1u));
+  if ((Dim != GLSL_SAMPLER_DIM_CUBE) && (NextArg + 1u < LodFlagArgIdx)) {
+    llvm::Value *OffVal = Call.getArgOperand (NextArg + 1u);
+    if (OffVal->getType ()->isIntOrIntVectorTy ()) {
+      if (auto *OffEn = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (NextArg))) {
+        auto *OffConst = llvm::dyn_cast<llvm::Constant> (OffVal);
+        if (!OffEn->isZero () && ((OffConst == nullptr) || !OffConst->isNullValue ())) {
+          OffsetDef = GetDef (OffVal);
+        }
       }
     }
   }

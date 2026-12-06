@@ -444,7 +444,9 @@
     std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (_sampleCount));
     [_device logGapOnce:"tex.msaa" detail:Detail];
   }
-  if (_textureType != MTLTextureType2D) {
+  if ((_textureType != MTLTextureType1D) && (_textureType != MTLTextureType2D) &&
+      (_textureType != MTLTextureType2DArray) && (_textureType != MTLTextureTypeCube) &&
+      (_textureType != MTLTextureType3D)) {
     char Key[32];
     char Detail[64];
     std::snprintf (Key, sizeof (Key), "tex.type.%lu", static_cast<unsigned long> (_textureType));
@@ -452,14 +454,6 @@
                    static_cast<unsigned long> (_height), static_cast<unsigned long> (_depth),
                    static_cast<unsigned long> (_arrayLength));
     [_device logGapOnce:Key detail:Detail];
-  }
-  if ((_swizzle.red != MTLTextureSwizzleRed) || (_swizzle.green != MTLTextureSwizzleGreen) ||
-      (_swizzle.blue != MTLTextureSwizzleBlue) || (_swizzle.alpha != MTLTextureSwizzleAlpha)) {
-    char Detail[64];
-    std::snprintf (Detail, sizeof (Detail), "rgba=%u,%u,%u,%u", static_cast<unsigned> (_swizzle.red),
-                   static_cast<unsigned> (_swizzle.green), static_cast<unsigned> (_swizzle.blue),
-                   static_cast<unsigned> (_swizzle.alpha));
-    [_device logGapOnce:"tex.swizzle" detail:Detail];
   }
   if ([descriptor respondsToSelector:@selector (protectionOptions)]) {
     _protectionOptions =
