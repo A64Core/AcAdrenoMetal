@@ -254,6 +254,7 @@ struct AcBufferBinding {
 struct AcComputeDispatchDesc {
   uint32_t                      GridGroups[3]          = {1u, 1u, 1u};
   uint32_t                      LocalSize[3]           = {0u, 0u, 0u}; // 0 => use compiled Shader.WorkgroupSize
+  uint32_t                      GridThreads[3]         = {0u, 0u, 0u}; // 0 => GridGroups * LocalSize
   uint32_t                      ThreadgroupMemoryBytes = 0u;
   std::vector<AcBufferBinding>  Buffers;
   std::vector<AcTextureBinding> Textures;

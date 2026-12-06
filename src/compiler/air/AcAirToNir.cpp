@@ -736,6 +736,13 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
               SvDef = nir_u2uN (&mB, SvDef, Bits);
             }
             break;
+          case AcSystemValue::ThreadsPerGrid:
+            // Stored in ir3 CS driver params vec4[1].xyz (base_workgroup_id slot, unused by Metal).
+            SvDef = ResizeVec (nir_load_base_workgroup_id (&mB), Comps);
+            if (Bits != 32u) {
+              SvDef = nir_u2uN (&mB, SvDef, Bits);
+            }
+            break;
           case AcSystemValue::ThreadIndexInThreadgroup:
             SvDef = nir_load_local_invocation_index (&mB);
             if (Bits != 32u) {
@@ -2663,6 +2670,26 @@ AirToNirTranslator::TranslateCall (llvm::CallBase &Call, std::string *OutError)
     nir_def *X     = GetDef (Call.getArgOperand (0));
     mValues[&Call] = AcNirVal::FromDef (
       nir_umin (&mB, nir_umax (&mB, X, GetDef (Call.getArgOperand (1))), GetDef (Call.getArgOperand (2))));
+    return true;
+  }
+  if (Name.starts_with ("llvm.uadd.sat.") || Name.starts_with ("air.addsat.u.")) {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_uadd_sat (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
+    return true;
+  }
+  if (Name.starts_with ("llvm.sadd.sat.") || Name.starts_with ("air.addsat.s.")) {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_iadd_sat (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
+    return true;
+  }
+  if (Name.starts_with ("llvm.usub.sat.") || Name.starts_with ("air.subsat.u.")) {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_usub_sat (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
+    return true;
+  }
+  if (Name.starts_with ("llvm.ssub.sat.") || Name.starts_with ("air.subsat.s.")) {
+    mValues[&Call] =
+      AcNirVal::FromDef (nir_isub_sat (&mB, GetDef (Call.getArgOperand (0)), GetDef (Call.getArgOperand (1))));
     return true;
   }
   if (DotBase == "abs") {

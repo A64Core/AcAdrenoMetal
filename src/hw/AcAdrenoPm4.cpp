@@ -1378,20 +1378,23 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   uint32_t Gy = std::max<uint32_t> (Desc.GridGroups[1], 1u);
   uint32_t Gz = std::max<uint32_t> (Desc.GridGroups[2], 1u);
 
-  // 7. Upload driver params (workgroup size, num workgroups, workgroup offset = 0).
+  // 7. Upload driver params (num_workgroups, threads_per_grid in base_group slot, local_size).
   if (Shader.DriverParamsSizeVec4 > 0u) {
+    uint32_t Tx         = (Desc.GridThreads[0] != 0u) ? Desc.GridThreads[0] : (Lx * Gx);
+    uint32_t Ty         = (Desc.GridThreads[1] != 0u) ? Desc.GridThreads[1] : (Ly * Gy);
+    uint32_t Tz         = (Desc.GridThreads[2] != 0u) ? Desc.GridThreads[2] : (Lz * Gz);
     uint32_t Params[16] = {};
     // ir3 CS driver param layout (fd6_const.cc):
     // vec4[0]: { num_workgroups.x, y, z, work_dim }
-    // vec4[1]: { base_group.x, y, z, subgroup_size }
+    // vec4[1]: { threads_per_grid.x, y, z (aliased to base_group), subgroup_size }
     // vec4[2]: { local_size.x, y, z, 0 }
     Params[0]        = Gx;
     Params[1]        = Gy;
     Params[2]        = Gz;
     Params[3]        = 3u;
-    Params[4]        = 0u;
-    Params[5]        = 0u;
-    Params[6]        = 0u;
+    Params[4]        = Tx;
+    Params[5]        = Ty;
+    Params[6]        = Tz;
     Params[7]        = (ThrSz == THREAD128) ? 128u : 64u;
     Params[8]        = Lx;
     Params[9]        = Ly;

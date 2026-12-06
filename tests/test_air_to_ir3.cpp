@@ -441,6 +441,58 @@ define <4 x float> @tex_read_off_fs(ptr addrspace(1) %tex, <4 x float> %pos) {
     printf ("PASS: synthetic tex_read_off_fs -> %3zu dwords\n", Out.IsaDwords.size ());
   }
 
+  // Verify saturating integer intrinsics (usub.sat / uadd.sat / ssub.sat / sadd.sat) + threads_per_grid.
+  {
+    static const char   *kSatAndGridIr = R"IR(
+declare i32 @llvm.usub.sat.i32(i32, i32)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+declare i32 @llvm.ssub.sat.i32(i32, i32)
+declare i32 @llvm.sadd.sat.i32(i32, i32)
+
+define void @sat_grid_cs(ptr addrspace(1) %out, <2 x i32> %gid, <2 x i32> %grid) {
+entry:
+  %gx = extractelement <2 x i32> %gid, i32 0
+  %tx = extractelement <2 x i32> %grid, i32 0
+  %a = call i32 @llvm.usub.sat.i32(i32 %gx, i32 1)
+  %b = call i32 @llvm.uadd.sat.i32(i32 %a, i32 %tx)
+  %c = call i32 @llvm.ssub.sat.i32(i32 %b, i32 2)
+  %d = call i32 @llvm.sadd.sat.i32(i32 %c, i32 3)
+  %p = getelementptr inbounds i32, ptr addrspace(1) %out, i32 %gx
+  store i32 %d, ptr addrspace(1) %p, align 4
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @sat_grid_cs, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2"}
+!5 = !{i32 2, !"air.threads_per_grid", !"air.arg_type_name", !"uint2"}
+)IR";
+    std::vector<uint8_t> SatBc;
+    if (!AssembleIr (kSatAndGridIr, SatBc)) {
+      fprintf (stderr, "FAIL: assemble synthetic sat_grid_cs IR\n");
+      return false;
+    }
+    AcAdreno::AcCompileOptions Opts;
+    Opts.AirOptions.VariableWorkgroupSize = true;
+    Opts.CaptureDisassembly               = true;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (SatBc.data (), SatBc.size (), "sat_grid_cs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic sat_grid_cs: %s\n", Err.c_str ());
+      return false;
+    }
+    if (Out.DriverParamsSizeVec4 < 2u) {
+      fprintf (stderr, "FAIL: synthetic sat_grid_cs missing driver params for threads_per_grid (size=%u)\n",
+               Out.DriverParamsSizeVec4);
+      return false;
+    }
+    printf ("PASS: synthetic sat_grid_cs -> %3zu dwords (driverParams=%u vec4s)\n", Out.IsaDwords.size (),
+            Out.DriverParamsSizeVec4);
+  }
+
   return true;
 }
 

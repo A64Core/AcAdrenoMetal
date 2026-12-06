@@ -325,7 +325,9 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf.adrenoDevice logGapOnce:"compute.stageInRegion" detail:""];
 }
 
-- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid
+       threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+                 gridThreads:(MTLSize)gridThreads
 {
   if ((_pipeline == nil) || !_pipeline.compiledShader) {
     return;
@@ -336,13 +338,16 @@ MtlCullToAc (MTLCullMode Mode)
   }
 
   AcAdreno::AcComputeDispatchDesc Desc;
-  Desc.GridGroups[0] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.width, 1u));
-  Desc.GridGroups[1] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.height, 1u));
-  Desc.GridGroups[2] = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.depth, 1u));
-  Desc.LocalSize[0]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.width, 1u));
-  Desc.LocalSize[1]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.height, 1u));
-  Desc.LocalSize[2]  = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u));
-  Desc.ScratchTsIova = PoolEntry->ScratchTs.GpuIova;
+  Desc.GridGroups[0]  = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.width, 1u));
+  Desc.GridGroups[1]  = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.height, 1u));
+  Desc.GridGroups[2]  = static_cast<uint32_t> (std::max<NSUInteger> (threadgroupsPerGrid.depth, 1u));
+  Desc.LocalSize[0]   = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.width, 1u));
+  Desc.LocalSize[1]   = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.height, 1u));
+  Desc.LocalSize[2]   = static_cast<uint32_t> (std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u));
+  Desc.GridThreads[0] = static_cast<uint32_t> (gridThreads.width);
+  Desc.GridThreads[1] = static_cast<uint32_t> (gridThreads.height);
+  Desc.GridThreads[2] = static_cast<uint32_t> (gridThreads.depth);
+  Desc.ScratchTsIova  = PoolEntry->ScratchTs.GpuIova;
 
   uint32_t TotalTgMem = 0u;
   for (uint32_t Bytes : _threadgroupMemBytes) {
@@ -384,23 +389,22 @@ MtlCullToAc (MTLCullMode Mode)
   [_cmdBuf appendCommandOp:Op];
 }
 
+- (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
+{
+  MTLSize GridThreads = MTLSizeMake (threadgroupsPerGrid.width * threadsPerThreadgroup.width,
+                                     threadgroupsPerGrid.height * threadsPerThreadgroup.height,
+                                     threadgroupsPerGrid.depth * threadsPerThreadgroup.depth);
+  [self dispatchThreadgroups:threadgroupsPerGrid threadsPerThreadgroup:threadsPerThreadgroup gridThreads:GridThreads];
+}
+
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
-  NSUInteger Lx = std::max<NSUInteger> (threadsPerThreadgroup.width, 1u);
-  NSUInteger Ly = std::max<NSUInteger> (threadsPerThreadgroup.height, 1u);
-  NSUInteger Lz = std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u);
-  if (((threadsPerGrid.width % Lx) != 0u) || ((threadsPerGrid.height % Ly) != 0u) ||
-      ((threadsPerGrid.depth % Lz) != 0u)) {
-    char Detail[64];
-    std::snprintf (
-      Detail, sizeof (Detail), "grid=%lux%lux%lu tg=%lux%lux%lu", static_cast<unsigned long> (threadsPerGrid.width),
-      static_cast<unsigned long> (threadsPerGrid.height), static_cast<unsigned long> (threadsPerGrid.depth),
-      static_cast<unsigned long> (Lx), static_cast<unsigned long> (Ly), static_cast<unsigned long> (Lz));
-    [_cmdBuf.adrenoDevice logGapOnce:"compute.nonMultGrid" detail:Detail];
-  }
-  MTLSize Groups = MTLSizeMake ((threadsPerGrid.width + Lx - 1u) / Lx, (threadsPerGrid.height + Ly - 1u) / Ly,
-                                (threadsPerGrid.depth + Lz - 1u) / Lz);
-  [self dispatchThreadgroups:Groups threadsPerThreadgroup:MTLSizeMake (Lx, Ly, Lz)];
+  NSUInteger Lx     = std::max<NSUInteger> (threadsPerThreadgroup.width, 1u);
+  NSUInteger Ly     = std::max<NSUInteger> (threadsPerThreadgroup.height, 1u);
+  NSUInteger Lz     = std::max<NSUInteger> (threadsPerThreadgroup.depth, 1u);
+  MTLSize    Groups = MTLSizeMake ((threadsPerGrid.width + Lx - 1u) / Lx, (threadsPerGrid.height + Ly - 1u) / Ly,
+                                   (threadsPerGrid.depth + Lz - 1u) / Lz);
+  [self dispatchThreadgroups:Groups threadsPerThreadgroup:MTLSizeMake (Lx, Ly, Lz) gridThreads:threadsPerGrid];
 }
 
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
