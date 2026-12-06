@@ -628,25 +628,35 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
       }
 
       case AcBindingKind::RenderTargetInput: {
-        // Framebuffer fetch input (e.g. InPlaceAlphaUnpremultiply in compositors).
-        // Expose as a framebuffer-fetch output variable (Mesa ir3 lowers uses_fbfetch_output natively).
-        nir_variable *FbVar = nullptr;
-        for (nir_variable *V : mOutputVars) {
-          if ((V != nullptr) && (V->data.location == static_cast<int> (FRAG_RESULT_DATA0 + ArgInfo.LocationIndex))) {
-            FbVar = V;
-            break;
-          }
-        }
-        if (FbVar == nullptr) {
-          FbVar                = nir_variable_create (mSh, nir_var_shader_out, glsl_vec4_type (), "fbfetch0");
-          FbVar->data.location = FRAG_RESULT_DATA0 + ArgInfo.LocationIndex;
-        }
-        FbVar->data.fb_fetch_output      = 1;
+        // Framebuffer fetch input ([[color(0)]], e.g. compositor in-place blending).
+        // Emit non-array nir_texop_txf_ms_fb directly so ir3 does not pull an unexported VARYING_SLOT_LAYER input.
         mSh->info.fs.uses_fbfetch_output = true;
-        nir_def *Val                     = nir_load_var (&mB, FbVar);
-        unsigned TargetBits              = LlvmScalarBitSize (ArgTy);
+        nir_def *FragCoord               = nir_load_frag_coord (&mB);
+        nir_def *PixelXY                 = nir_f2i32 (&mB, nir_trim_vector (&mB, FragCoord, 2u));
+        nir_def *SampleId                = nir_load_sample_id (&mB);
+
+        nir_tex_instr *Tex    = nir_tex_instr_create (mSh, 3u);
+        Tex->op               = nir_texop_txf_ms_fb;
+        Tex->sampler_dim      = GLSL_SAMPLER_DIM_2D;
+        Tex->coord_components = 2;
+        Tex->is_array         = false;
+        Tex->can_speculate    = true;
+        Tex->dest_type        = ArgTy->getScalarType ()->isIntegerTy () ? nir_type_uint32 : nir_type_float32;
+        Tex->src[0]           = nir_tex_src_for_ssa (nir_tex_src_coord, PixelXY);
+        Tex->src[1]           = nir_tex_src_for_ssa (nir_tex_src_ms_index, SampleId);
+        nir_def *FbIdxDef     = nir_imm_int (&mB, static_cast<int> (ArgInfo.LocationIndex));
+        Tex->src[2]           = nir_tex_src_for_ssa (nir_tex_src_texture_handle, FbIdxDef);
+        nir_def_init (&Tex->instr, &Tex->def, 4u, 32u);
+        nir_builder_instr_insert (&mB, &Tex->instr);
+
+        nir_def *Val        = &Tex->def;
+        unsigned TargetBits = LlvmScalarBitSize (ArgTy);
         if (Val->bit_size != TargetBits) {
-          Val = nir_f2fN (&mB, Val, TargetBits);
+          if (ArgTy->getScalarType ()->isFloatingPointTy ()) {
+            Val = nir_f2fN (&mB, Val, TargetBits);
+          } else {
+            Val = nir_u2uN (&mB, Val, TargetBits);
+          }
         }
         Val              = ResizeVec (Val, LlvmNumComponents (ArgTy));
         mValues[LlvmArg] = AcNirVal::FromDef (Val);

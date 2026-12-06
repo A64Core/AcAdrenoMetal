@@ -2152,6 +2152,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     struct FsVaryingInfo {
       uint8_t InLoc;
       uint8_t CompMask;
+      bool    Exported = false;
     };
     std::unordered_map<uint32_t, FsVaryingInfo> FsSlotInfo;
     uint32_t                                    VarMask[4] = {};
@@ -2186,6 +2187,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       } else {
         auto It = FsSlotInfo.find (Out.Slot);
         if (It != FsSlotInfo.end ()) {
+          It->second.Exported = true;
           Links.push_back ({Out.RegId, It->second.CompMask, It->second.InLoc});
         }
       }
@@ -2388,6 +2390,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         Cs.EmitWaitForIdle ();
         if (Pass.ScratchTsIova != 0ULL) {
           Cs.EmitEventWriteTs (PC_CCU_FLUSH_COLOR_TS, Pass.ScratchTsIova, 2u);
+          Cs.EmitWaitMemWrites ();
         }
         Cs.EmitEventWrite (PC_CCU_INVALIDATE_COLOR);
         Cs.EmitEventWrite (CACHE_INVALIDATE);
@@ -2473,8 +2476,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
       bool    HasFragCoord = Fs.UsesFragCoord && (Fs.FragCoordRegId != kInvalidReg);
       uint8_t CoordMask    = HasFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
+      bool    HasZwCoord   = HasFragCoord && ((CoordMask & 0xCu) != 0u);
       uint8_t XyCoordReg   = HasFragCoord ? Fs.FragCoordRegId : kInvalidReg;
-      uint8_t ZwCoordReg   = HasFragCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
+      uint8_t ZwCoordReg   = HasZwCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
       bool    UsesFace     = (Fs.FaceRegId != kInvalidReg);
       bool    UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
       bool    UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
@@ -2520,14 +2524,19 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       // Varying interpolation modes (A6xx a6xx.xml: INTERP_SMOOTH=0, INTERP_FLAT=1, INTERP_ZERO=2, INTERP_ONE=3).
       uint32_t InterpModes[8] = {};
       for (const auto &In : Fs.Inputs) {
-        if (!In.SysVal && In.Bary && In.Flat) {
-          uint32_t Loc = static_cast<uint32_t> (In.InLoc);
-          for (uint32_t c = 0; c < 4u; ++c) {
-            if ((In.CompMask & (1u << c)) != 0u) {
-              if (Loc < 128u) {
-                InterpModes[Loc / 16u] |= (static_cast<uint32_t> (INTERP_FLAT) << ((Loc % 16u) * 2u));
+        if (!In.SysVal && In.Bary) {
+          auto                  It       = FsSlotInfo.find (In.Slot);
+          bool                  Exported = (It != FsSlotInfo.end ()) && It->second.Exported;
+          enum a6xx_interp_mode Mode     = !Exported ? INTERP_ZERO : (In.Flat ? INTERP_FLAT : INTERP_SMOOTH);
+          if (Mode != INTERP_SMOOTH) {
+            uint32_t Loc = static_cast<uint32_t> (In.InLoc);
+            for (uint32_t c = 0; c < 4u; ++c) {
+              if ((In.CompMask & (1u << c)) != 0u) {
+                if (Loc < 128u) {
+                  InterpModes[Loc / 16u] |= (static_cast<uint32_t> (Mode) << ((Loc % 16u) * 2u));
+                }
+                ++Loc;
               }
-              ++Loc;
             }
           }
         }

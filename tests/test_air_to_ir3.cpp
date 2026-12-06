@@ -615,13 +615,15 @@ entry:
       fprintf (stderr, "FAIL: synthetic fbfetch_fs: %s\n", Err.c_str ());
       return false;
     }
-    if (!Out.UsesFbRead || (Out.FbReadTexSlot != 0u)) {
-      fprintf (stderr, "FAIL: synthetic fbfetch_fs expected UsesFbRead=true slot=0 (got %d, %u)\n",
-               Out.UsesFbRead ? 1 : 0, Out.FbReadTexSlot);
+    if (!Out.UsesFbRead || (Out.FbReadTexSlot != 0u) || !Out.UsesFragCoord || (Out.TotalIn != 0u) ||
+        (Out.Disassembly.find ("isamm") == std::string::npos)) {
+      fprintf (stderr, "FAIL: synthetic fbfetch_fs unexpected metadata (fb=%d slot=%u fc=%d totalIn=%u):\n%s\n",
+               Out.UsesFbRead ? 1 : 0, Out.FbReadTexSlot, Out.UsesFragCoord ? 1 : 0, Out.TotalIn,
+               Out.Disassembly.c_str ());
       return false;
     }
-    printf ("PASS: synthetic fbfetch_fs -> %3zu dwords (fb_read slot=%u verified)\n", Out.IsaDwords.size (),
-            Out.FbReadTexSlot);
+    printf ("PASS: synthetic fbfetch_fs -> %3zu dwords (isamm fb_read slot=%u totalIn=%u verified)\n",
+            Out.IsaDwords.size (), Out.FbReadTexSlot, Out.TotalIn);
   }
 
   return true;
