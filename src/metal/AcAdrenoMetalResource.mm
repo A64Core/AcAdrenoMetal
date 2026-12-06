@@ -1419,11 +1419,6 @@
       std::snprintf (Detail, sizeof (Detail), "fn=%lu", static_cast<unsigned long> (descriptor.compareFunction));
       [_device logGapOnce:"samp.compare" detail:Detail];
     }
-    if (descriptor.maxAnisotropy > 1u) {
-      char Detail[32];
-      std::snprintf (Detail, sizeof (Detail), "max=%lu", static_cast<unsigned long> (descriptor.maxAnisotropy));
-      [_device logGapOnce:"samp.aniso" detail:Detail];
-    }
     if ([descriptor respondsToSelector:@selector (lodAverage)] && descriptor.lodAverage) {
       [_device logGapOnce:"samp.lodAvg" detail:""];
     }

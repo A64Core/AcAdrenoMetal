@@ -540,6 +540,51 @@ entry:
     printf ("PASS: synthetic sample_lod_fs -> %3zu dwords (saml verified)\n", Out.IsaDwords.size ());
   }
 
+  // Verify air.sample_texture_2d_grad lowers explicit ddx/ddy gradients to samgq.
+  {
+    static const char   *kSampleGradIr = R"IR(
+@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 34901797601020489, i64 0], align 8
+declare { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, i1, <2 x i32>, float, i32)
+
+define <4 x float> @sample_grad_fs(<2 x float> %uv, ptr addrspace(1) %tex, ptr addrspace(2) %ubuf) {
+entry:
+  %ddx = load <2 x float>, ptr addrspace(2) %ubuf, align 8
+  %s = call { <4 x float>, i8 } @air.sample_texture_2d_grad.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv, <2 x float> %ddx, <2 x float> %ddx, i1 false, <2 x i32> zeroinitializer, float 0.0, i32 0)
+  %c = extractvalue { <4 x float>, i8 } %s, 0
+  ret <4 x float> %c
+}
+
+!air.fragment = !{!0}
+!air.sampler_states = !{!6}
+!0 = !{ptr @sample_grad_fs, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4, !5, !7}
+!4 = !{i32 0, !"air.fragment_input", !"user(texcoord)", !"air.center", !"air.perspective"}
+!5 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>"}
+!7 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2}
+!6 = !{!"air.sampler_state", ptr addrspace(2) @__air_sampler_state}
+)IR";
+    std::vector<uint8_t> GradBc;
+    if (!AssembleIr (kSampleGradIr, GradBc)) {
+      fprintf (stderr, "FAIL: assemble synthetic sample_grad_fs IR\n");
+      return false;
+    }
+    AcAdreno::AcCompileOptions Opts;
+    Opts.CaptureDisassembly = true;
+    AcAdreno::AcCompiledShader Out;
+    std::string                Err;
+    if (!Compiler.CompileAirBitcode (GradBc.data (), GradBc.size (), "sample_grad_fs", nullptr, Opts, &Out, &Err)) {
+      fprintf (stderr, "FAIL: synthetic sample_grad_fs: %s\n", Err.c_str ());
+      return false;
+    }
+    if (Out.Disassembly.find ("samgq") == std::string::npos) {
+      fprintf (stderr, "FAIL: synthetic sample_grad_fs missing samgq in ISA:\n%s\n", Out.Disassembly.c_str ());
+      return false;
+    }
+    printf ("PASS: synthetic sample_grad_fs -> %3zu dwords (samgq verified)\n", Out.IsaDwords.size ());
+  }
+
   return true;
 }
 

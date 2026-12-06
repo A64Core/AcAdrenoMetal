@@ -1324,10 +1324,29 @@ EncodeA6xxTexSampler (uint32_t Out[4], const AcAirSamplerDesc &Samp)
   float MinLod    = MipNone ? 0.0f : std::min (std::max (HalfToFloat (Samp.LodMinHalf), 0.0f), 15.9f);
   float MaxLod    = MipNone ? 0.0f : std::min (std::max (HalfToFloat (Samp.LodMaxHalf), 0.0f), 15.9f);
 
-  Out[0] =
-    (MipLinear ? A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR : 0u) | A6XX_TEX_SAMP_0_XY_MAG (ToA6xxFilter (Samp.MagFilter)) |
-    A6XX_TEX_SAMP_0_XY_MIN (ToA6xxFilter (Samp.MinFilter)) | A6XX_TEX_SAMP_0_WRAP_S (ToA6xxWrap (Samp.SAddress)) |
-    A6XX_TEX_SAMP_0_WRAP_T (ToA6xxWrap (Samp.TAddress)) | A6XX_TEX_SAMP_0_WRAP_R (ToA6xxWrap (Samp.RAddress));
+  enum a6xx_tex_aniso Aniso = A6XX_TEX_ANISO_1;
+  if (Samp.MaxAnisotropy >= 16u) {
+    Aniso = A6XX_TEX_ANISO_16;
+  } else if (Samp.MaxAnisotropy >= 8u) {
+    Aniso = A6XX_TEX_ANISO_8;
+  } else if (Samp.MaxAnisotropy >= 4u) {
+    Aniso = A6XX_TEX_ANISO_4;
+  } else if (Samp.MaxAnisotropy >= 2u) {
+    Aniso = A6XX_TEX_ANISO_2;
+  }
+  auto ResolveFilter = [&](AcSamplerFilter F)->enum a6xx_tex_filter
+  {
+    if (F != AcSamplerFilter::Linear) {
+      return A6XX_TEX_NEAREST;
+    }
+    return (Aniso != A6XX_TEX_ANISO_1) ? A6XX_TEX_ANISO : A6XX_TEX_LINEAR;
+  };
+
+  Out[0] = (MipLinear ? A6XX_TEX_SAMP_0_MIPFILTER_LINEAR_NEAR : 0u) |
+           A6XX_TEX_SAMP_0_XY_MAG (ResolveFilter (Samp.MagFilter)) |
+           A6XX_TEX_SAMP_0_XY_MIN (ResolveFilter (Samp.MinFilter)) | A6XX_TEX_SAMP_0_ANISO (Aniso) |
+           A6XX_TEX_SAMP_0_WRAP_S (ToA6xxWrap (Samp.SAddress)) | A6XX_TEX_SAMP_0_WRAP_T (ToA6xxWrap (Samp.TAddress)) |
+           A6XX_TEX_SAMP_0_WRAP_R (ToA6xxWrap (Samp.RAddress));
 
   Out[1] = (MipNone ? A6XX_TEX_SAMP_1_MIPFILTER_LINEAR_FAR : 0u) |
            (!Samp.NormalizedCoords ? A6XX_TEX_SAMP_1_UNNORM_COORDS : 0u) | A6XX_TEX_SAMP_1_MIN_LOD (MinLod) |
@@ -1615,7 +1634,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_GRAS_CL_ARRAY_SIZE, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_CL_GUARDBAND_CLIP_ADJ, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SU_POINT_MINMAX,
-              A6XX_GRAS_SU_POINT_MINMAX_MIN (1.0f) | A6XX_GRAS_SU_POINT_MINMAX_MAX (1.0f));
+              A6XX_GRAS_SU_POINT_MINMAX_MIN (1.0f / 16.0f) | A6XX_GRAS_SU_POINT_MINMAX_MAX (4092.0f));
   Cs.EmitReg (REG_A6XX_GRAS_SU_POINT_SIZE, A6XX_GRAS_SU_POINT_SIZE (1.0f));
   Cs.EmitReg (REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, 0u);
   Cs.EmitReg (REG_A6XX_GRAS_SU_POLY_OFFSET_OFFSET, 0u);
@@ -2152,11 +2171,15 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       }
     }
 
-    // Emit non-position varyings first (in ascending VPC outloc order), then VARYING_SLOT_POS last.
-    uint8_t PosRegId = kInvalidReg;
+    // Emit non-position varyings first (in ascending VPC outloc order), then VARYING_SLOT_POS, then VARYING_SLOT_PSIZ.
+    uint8_t PosRegId    = kInvalidReg;
+    uint8_t PsizeRegId  = kInvalidReg;
+    uint8_t PsizeVpcLoc = 0xFFu;
     for (const auto &Out : Vs.Outputs) {
       if (Out.Slot == VARYING_SLOT_POS) {
         PosRegId = Out.RegId;
+      } else if (Out.Slot == VARYING_SLOT_PSIZ) {
+        PsizeRegId = Out.RegId;
       } else {
         auto It = FsSlotInfo.find (Out.Slot);
         if (It != FsSlotInfo.end ()) {
@@ -2170,6 +2193,11 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       PosVpcLoc = static_cast<uint8_t> (std::max<uint32_t> (NextVpcLoc, FsTotalIn));
       Links.push_back ({PosRegId, 0xFu, PosVpcLoc});
       NextVpcLoc = static_cast<uint32_t> (PosVpcLoc) + 4u;
+    }
+    if (PsizeRegId != kInvalidReg) {
+      PsizeVpcLoc = static_cast<uint8_t> (NextVpcLoc);
+      Links.push_back ({PsizeRegId, 0x1u, PsizeVpcLoc});
+      NextVpcLoc += 1u;
     }
     if (PosVpcLoc == 0xFFu) {
       PosVpcLoc = 0u;
@@ -2316,8 +2344,10 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     // VPC & PC linkage.
     uint32_t StrideInVpc = std::max<uint32_t> (NextVpcLoc, 4u);
     Cs.EmitReg (REG_A6XX_VPC_VS_CNTL, A6XX_VPC_VS_CNTL_STRIDE_IN_VPC (StrideInVpc) |
-                                        A6XX_VPC_VS_CNTL_POSITIONLOC (PosVpcLoc) | A6XX_VPC_VS_CNTL_PSIZELOC (0xFFu));
-    Cs.EmitReg (REG_A6XX_PC_VS_CNTL, A6XX_PC_VS_CNTL_STRIDE_IN_VPC (StrideInVpc));
+                                        A6XX_VPC_VS_CNTL_POSITIONLOC (PosVpcLoc) |
+                                        A6XX_VPC_VS_CNTL_PSIZELOC (PsizeVpcLoc));
+    Cs.EmitReg (REG_A6XX_PC_VS_CNTL, A6XX_PC_VS_CNTL_STRIDE_IN_VPC (StrideInVpc) |
+                                       ((PsizeRegId != kInvalidReg) ? A6XX_PC_VS_CNTL_PSIZE : 0u));
     Cs.EmitReg (REG_A6XX_GRAS_CL_VS_CLIP_CULL_DISTANCE, 0u);
     Cs.EmitReg (REG_A6XX_VPC_VS_CLIP_CULL_CNTL, A6XX_VPC_VS_CLIP_CULL_CNTL_CLIP_DIST_03_LOC (0xFFu) |
                                                   A6XX_VPC_VS_CLIP_CULL_CNTL_CLIP_DIST_47_LOC (0xFFu));

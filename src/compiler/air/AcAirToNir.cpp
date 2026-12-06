@@ -1462,79 +1462,109 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
     }
   }
 
-  // Apple AIR encodes sample LOD control as an i1 is_explicit_lod flag immediately before the first
-  // scalar float argument (level(lod) when true, bias(b) when false and non-zero, implicit otherwise).
+  // Apple AIR encodes either explicit gradients (air.sample_texture_*_grad with consecutive ddx/ddy
+  // matching Coord's spatial float type) or LOD control as an i1 is_explicit_lod flag immediately
+  // before the first scalar float argument (level(lod) when true, bias(b) when false and non-zero).
   // Vertex and compute shaders have no implicit derivatives -> force explicit LOD 0.
   nir_texop TexOp         = (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment) ? nir_texop_tex : nir_texop_txl;
   nir_def  *LodVal        = nullptr;
+  nir_def  *DdxDef        = nullptr;
+  nir_def  *DdyDef        = nullptr;
   unsigned  LodValArgIdx  = Call.arg_size ();
   unsigned  LodFlagArgIdx = Call.arg_size ();
+  unsigned  GradArgStart  = Call.arg_size ();
 
-  for (unsigned i = NextArg; i < Call.arg_size (); ++i) {
-    if (Call.getArgOperand (i)->getType ()->isFloatingPointTy ()) {
-      LodValArgIdx = i;
-      break;
-    }
-  }
-  if ((LodValArgIdx < Call.arg_size ()) && (LodValArgIdx > NextArg)) {
-    llvm::Value *FlagVal = Call.getArgOperand (LodValArgIdx - 1u);
-    if (FlagVal->getType ()->isIntegerTy (1u)) {
-      LodFlagArgIdx      = LodValArgIdx - 1u;
-      bool IsExplicitLod = true;
-      if (auto *FlagCi = llvm::dyn_cast<llvm::ConstantInt> (FlagVal)) {
-        IsExplicitLod = !FlagCi->isZero ();
-      }
-      llvm::Value *RawLod  = Call.getArgOperand (LodValArgIdx);
-      bool         IsZeroF = false;
-      if (auto *Cfp = llvm::dyn_cast<llvm::ConstantFP> (RawLod)) {
-        IsZeroF = Cfp->isZero ();
-      } else if (auto *C = llvm::dyn_cast<llvm::Constant> (RawLod)) {
-        IsZeroF = C->isNullValue ();
-      }
-
-      if (IsExplicitLod) {
-        nir_def *Def = GetDef (RawLod);
-        if (Def->bit_size != 32u) {
-          Def = nir_f2f32 (&mB, Def);
+  if (Name.contains ("grad")) {
+    llvm::Type *CoordTy = Call.getArgOperand (CoordArg)->getType ();
+    for (unsigned i = NextArg; i + 1u < Call.arg_size (); ++i) {
+      if ((Call.getArgOperand (i)->getType () == CoordTy) && (Call.getArgOperand (i + 1u)->getType () == CoordTy)) {
+        GradArgStart = i;
+        DdxDef       = GetDef (Call.getArgOperand (i));
+        DdyDef       = GetDef (Call.getArgOperand (i + 1u));
+        if (DdxDef->bit_size != 32u) {
+          DdxDef = nir_f2f32 (&mB, DdxDef);
         }
-        TexOp  = nir_texop_txl;
-        LodVal = Def;
-      } else if (!IsZeroF && (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment)) {
-        nir_def *Def = GetDef (RawLod);
-        if (Def->bit_size != 32u) {
-          Def = nir_f2f32 (&mB, Def);
+        if (DdyDef->bit_size != 32u) {
+          DdyDef = nir_f2f32 (&mB, DdyDef);
         }
-        TexOp  = nir_texop_txb;
-        LodVal = Def;
+        TexOp = nir_texop_txd;
+        break;
       }
     }
   }
-  if ((TexOp == nir_texop_txl) && (LodVal == nullptr)) {
-    LodVal = nir_imm_float (&mB, 0.0f);
+
+  if (TexOp != nir_texop_txd) {
+    for (unsigned i = NextArg; i < Call.arg_size (); ++i) {
+      if (Call.getArgOperand (i)->getType ()->isFloatingPointTy ()) {
+        LodValArgIdx = i;
+        break;
+      }
+    }
+    if ((LodValArgIdx < Call.arg_size ()) && (LodValArgIdx > NextArg)) {
+      llvm::Value *FlagVal = Call.getArgOperand (LodValArgIdx - 1u);
+      if (FlagVal->getType ()->isIntegerTy (1u)) {
+        LodFlagArgIdx      = LodValArgIdx - 1u;
+        bool IsExplicitLod = true;
+        if (auto *FlagCi = llvm::dyn_cast<llvm::ConstantInt> (FlagVal)) {
+          IsExplicitLod = !FlagCi->isZero ();
+        }
+        llvm::Value *RawLod  = Call.getArgOperand (LodValArgIdx);
+        bool         IsZeroF = false;
+        if (auto *Cfp = llvm::dyn_cast<llvm::ConstantFP> (RawLod)) {
+          IsZeroF = Cfp->isZero ();
+        } else if (auto *C = llvm::dyn_cast<llvm::Constant> (RawLod)) {
+          IsZeroF = C->isNullValue ();
+        }
+
+        if (IsExplicitLod) {
+          nir_def *Def = GetDef (RawLod);
+          if (Def->bit_size != 32u) {
+            Def = nir_f2f32 (&mB, Def);
+          }
+          TexOp  = nir_texop_txl;
+          LodVal = Def;
+        } else if (!IsZeroF && (mAirMod.GetBindings ().Stage == AcShaderStage::Fragment)) {
+          nir_def *Def = GetDef (RawLod);
+          if (Def->bit_size != 32u) {
+            Def = nir_f2f32 (&mB, Def);
+          }
+          TexOp  = nir_texop_txb;
+          LodVal = Def;
+        }
+      }
+    }
+    if ((TexOp == nir_texop_txl) && (LodVal == nullptr)) {
+      LodVal = nir_imm_float (&mB, 0.0f);
+    }
   }
 
   // Optional constant texel offset when offset_enable is constant true (1D/2D/3D only, non-zero).
   nir_def *OffsetDef = nullptr;
-  if ((Dim != GLSL_SAMPLER_DIM_CUBE) && (NextArg + 1u < LodFlagArgIdx)) {
-    llvm::Value *OffVal = Call.getArgOperand (NextArg + 1u);
-    if (OffVal->getType ()->isIntOrIntVectorTy ()) {
-      if (auto *OffEn = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (NextArg))) {
-        auto *OffConst = llvm::dyn_cast<llvm::Constant> (OffVal);
-        if (!OffEn->isZero () && ((OffConst == nullptr) || !OffConst->isNullValue ())) {
-          OffsetDef = GetDef (OffVal);
+  if (Dim != GLSL_SAMPLER_DIM_CUBE) {
+    unsigned OffSearchStart = (GradArgStart == NextArg) ? (NextArg + 2u) : NextArg;
+    unsigned OffSearchEnd   = std::min (LodFlagArgIdx, (GradArgStart > NextArg) ? GradArgStart : Call.arg_size ());
+    if (OffSearchStart + 1u < OffSearchEnd) {
+      llvm::Value *OffVal = Call.getArgOperand (OffSearchStart + 1u);
+      if (OffVal->getType ()->isIntOrIntVectorTy ()) {
+        if (auto *OffEn = llvm::dyn_cast<llvm::ConstantInt> (Call.getArgOperand (OffSearchStart))) {
+          auto *OffConst = llvm::dyn_cast<llvm::Constant> (OffVal);
+          if (!OffEn->isZero () && ((OffConst == nullptr) || !OffConst->isNullValue ())) {
+            OffsetDef = GetDef (OffVal);
+          }
         }
       }
     }
   }
 
-  unsigned       NumSrcs = 1u + ((LodVal != nullptr) ? 1u : 0u) + ((OffsetDef != nullptr) ? 1u : 0u);
-  nir_tex_instr *Tex     = nir_tex_instr_create (mSh, NumSrcs);
-  Tex->op                = TexOp;
-  Tex->sampler_dim       = Dim;
-  Tex->is_array          = IsArray;
-  Tex->coord_components  = Coord->num_components;
-  Tex->texture_index     = TexPtr.Slot;
-  Tex->sampler_index     = SampPtr.Slot;
+  unsigned NumSrcs =
+    1u + ((LodVal != nullptr) ? 1u : 0u) + ((DdxDef != nullptr) ? 2u : 0u) + ((OffsetDef != nullptr) ? 1u : 0u);
+  nir_tex_instr *Tex    = nir_tex_instr_create (mSh, NumSrcs);
+  Tex->op               = TexOp;
+  Tex->sampler_dim      = Dim;
+  Tex->is_array         = IsArray;
+  Tex->coord_components = Coord->num_components;
+  Tex->texture_index    = TexPtr.Slot;
+  Tex->sampler_index    = SampPtr.Slot;
 
   // Determine destination component type/bit size from LLVM return type ({ <4 x T>, i8 } or <4 x T>).
   llvm::Type *ColorTy = Call.getType ();
@@ -1555,6 +1585,10 @@ AirToNirTranslator::TranslateTextureSample (llvm::CallBase &Call, llvm::StringRe
   if (LodVal != nullptr) {
     nir_tex_src_type Kind = (TexOp == nir_texop_txb) ? nir_tex_src_bias : nir_tex_src_lod;
     Tex->src[S++]         = nir_tex_src_for_ssa (Kind, LodVal);
+  }
+  if ((DdxDef != nullptr) && (DdyDef != nullptr)) {
+    Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_ddx, DdxDef);
+    Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_ddy, DdyDef);
   }
   if (OffsetDef != nullptr) {
     Tex->src[S++] = nir_tex_src_for_ssa (nir_tex_src_offset, OffsetDef);
