@@ -1241,11 +1241,28 @@ AcPixelFormatBytesPerPixel (AcPixelFormat Fmt)
   return BytesPerPixel (Fmt);
 }
 
+enum a3xx_msaa_samples
+ToA6xxMsaaSamples (uint32_t Samples)
+{
+  if (Samples >= 8u) {
+    return MSAA_EIGHT;
+  }
+  if (Samples >= 4u) {
+    return MSAA_FOUR;
+  }
+  if (Samples >= 2u) {
+    return MSAA_TWO;
+  }
+  return MSAA_ONE;
+}
+
 void
 EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
 {
   std::memset (Out, 0, 16u * sizeof (uint32_t));
-  uint32_t Pitch = (Tex.BytesPerRow != 0u) ? Tex.BytesPerRow : ((Tex.Width * BytesPerPixel (Tex.Format) + 63u) & ~63u);
+  uint32_t Samples = std::max<uint32_t> (Tex.SampleCount, 1u);
+  uint32_t Pitch =
+    (Tex.BytesPerRow != 0u) ? Tex.BytesPerRow : ((Tex.Width * BytesPerPixel (Tex.Format) * Samples + 63u) & ~63u);
 
   enum a6xx_tex_swiz BaseSwiz[4] = {A6XX_TEX_X, A6XX_TEX_Y, A6XX_TEX_Z, A6XX_TEX_W};
   if (Tex.Format == AcPixelFormat::A8Unorm) {
@@ -1284,12 +1301,13 @@ EncodeA6xxTexConst2D (uint32_t Out[16], const AcTextureBinding &Tex)
     Depth   = std::max<uint32_t> (Tex.ArrayLength, 6u);
   }
 
-  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle, mip levels.
+  // A6XX_TEX_MEMOBJ_0: tile mode, format, swap, swizzle, mip levels, MSAA sample count.
   uint32_t MipLvls = std::min<uint32_t> (std::max<uint32_t> (Tex.MipLevels, 1u) - 1u, 15u);
   Out[0] = A6XX_TEX_MEMOBJ_0_FMT (ToA6xxTexFormat (Tex.Format)) | A6XX_TEX_MEMOBJ_0_TILE_MODE (TILE6_LINEAR) |
            A6XX_TEX_MEMOBJ_0_SWAP (ToA6xxSwap (Tex.Format)) | A6XX_TEX_MEMOBJ_0_SWIZ_X (SwizX) |
            A6XX_TEX_MEMOBJ_0_SWIZ_Y (SwizY) | A6XX_TEX_MEMOBJ_0_SWIZ_Z (SwizZ) | A6XX_TEX_MEMOBJ_0_SWIZ_W (SwizW) |
-           A6XX_TEX_MEMOBJ_0_MIPLVLS (MipLvls) | (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
+           A6XX_TEX_MEMOBJ_0_MIPLVLS (MipLvls) | A6XX_TEX_MEMOBJ_0_SAMPLES (ToA6xxMsaaSamples (Samples)) |
+           (IsSrgbFormat (Tex.Format) ? A6XX_TEX_MEMOBJ_0_SRGB : 0u);
 
   // A6XX_TEX_MEMOBJ_1: width, height.
   Out[1] = A6XX_TEX_MEMOBJ_1_WIDTH (std::max<uint32_t> (Tex.Width, 1u)) |
@@ -1563,11 +1581,13 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
     Rt0.Height  = Pass.Height;
     Rt0.BytesPerRow =
       (Pass.BytesPerRow != 0u) ? Pass.BytesPerRow : ((Pass.Width * BytesPerPixel (Pass.ColorFormat) + 63u) & ~63u);
-    Rt0.Format = Pass.ColorFormat;
-    Rt0.Clear  = Pass.ClearColor;
+    Rt0.Format      = Pass.ColorFormat;
+    Rt0.SampleCount = std::max<uint32_t> (Pass.SampleCount, 1u);
+    Rt0.Clear       = Pass.ClearColor;
     std::memcpy (Rt0.ClearRgba, Pass.ClearRgba, sizeof (Rt0.ClearRgba));
     Rts.push_back (Rt0);
   }
+  uint32_t PassSamples = std::max<uint32_t> (Pass.SampleCount, 1u);
   for (const auto &Extra : Pass.ExtraColorAttachments) {
     if ((Extra.GpuIova != 0ULL) && (Rts.size () < 4u)) {
       AcColorAttachmentDesc Rt = Extra;
@@ -1577,12 +1597,15 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       if (Rt.Height == 0u) {
         Rt.Height = Pass.Height;
       }
+      Rt.SampleCount = std::max<uint32_t> (Rt.SampleCount, 1u);
+      PassSamples    = std::max (PassSamples, Rt.SampleCount);
       if (Rt.BytesPerRow == 0u) {
-        Rt.BytesPerRow = (Rt.Width * BytesPerPixel (Rt.Format) + 63u) & ~63u;
+        Rt.BytesPerRow = (Rt.Width * BytesPerPixel (Rt.Format) * Rt.SampleCount + 63u) & ~63u;
       }
       Rts.push_back (Rt);
     }
   }
+  enum a3xx_msaa_samples PassMsaa = ToA6xxMsaaSamples (PassSamples);
 
   bool HasDepth   = (Pass.DepthGpuIova != 0ULL) && (ToA6xxDepthFormat (Pass.DepthFormat) != DEPTH6_NONE);
   bool HasStencil = (Pass.StencilGpuIova != 0ULL);
@@ -1710,7 +1733,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
     auto EmitA2dSolidFill = [&] (uint64_t DstIova, uint32_t DstPitch, uint32_t W, uint32_t H, enum a6xx_format Fmt,
                                  enum a3xx_color_swap Swap, enum a6xx_sp_a2d_output_ifmt_type OutIfmtType, bool IsSrgb,
-                                 uint32_t WriteMask, const uint32_t ClearDw[4]) {
+                                 enum a3xx_msaa_samples DestSamples, uint32_t WriteMask, const uint32_t ClearDw[4]) {
       enum a6xx_2d_ifmt Ifmt       = ToA6xx2dIfmt (Fmt, IsSrgb);
       uint32_t          A2dBltCntl = A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR | A6XX_RB_A2D_BLT_CNTL_COLOR_FORMAT (Fmt) |
                                      A6XX_RB_A2D_BLT_CNTL_MASK (WriteMask) | A6XX_RB_A2D_BLT_CNTL_IFMT (Ifmt);
@@ -1724,7 +1747,9 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
                     (IsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) | A6XX_SP_A2D_OUTPUT_INFO_MASK (WriteMask));
       Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO, A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (Fmt) |
                                                       A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
-                                                      A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (Swap));
+                                                      A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (Swap) |
+                                                      A6XX_RB_A2D_DEST_BUFFER_INFO_SAMPLES (DestSamples) |
+                                                      (IsSrgb ? A6XX_RB_A2D_DEST_BUFFER_INFO_SRGB : 0u));
       uint32_t SafePitch = std::max<uint32_t> (DstPitch, 64u);
       Cs.EmitReg64 (REG_A6XX_RB_A2D_DEST_BUFFER_BASE, DstIova);
       Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, A6XX_RB_A2D_DEST_BUFFER_PITCH (SafePitch));
@@ -1750,8 +1775,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       uint32_t ClearDw[4] = {};
       EncodeA2dClearColor (Rt.Format, Rt.ClearRgba, ClearDw);
       EmitA2dSolidFill (Rt.GpuIova, Rt.BytesPerRow, Rt.Width, Rt.Height, ToA6xxFormat (Rt.Format),
-                        ToA6xxSwap (Rt.Format), ToA6xxOutputIfmtType (Rt.Format), IsSrgbFormat (Rt.Format), 0xFu,
-                        ClearDw);
+                        ToA6xxSwap (Rt.Format), ToA6xxOutputIfmtType (Rt.Format), IsSrgbFormat (Rt.Format),
+                        ToA6xxMsaaSamples (Rt.SampleCount), 0xFu, ClearDw);
     }
 
     if (HasDepth && (Pass.ClearDepth || ClearPackedStencil)) {
@@ -1759,7 +1784,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
       if (Pass.DepthFormat == AcPixelFormat::Depth32Float) {
         ClearDw[0] = FloatToU32 (Pass.ClearDepthVal);
         EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_32_FLOAT, WZYX,
-                          OUTPUT_IFMT_2D_FLOAT, false, 0xFu, ClearDw);
+                          OUTPUT_IFMT_2D_FLOAT, false, PassMsaa, 0xFu, ClearDw);
       } else {
         float    Clamped = std::min (std::max (Pass.ClearDepthVal, 0.0f), 1.0f);
         uint32_t Z24     = static_cast<uint32_t> (std::lround (Clamped * 16777215.0f)) & 0xFFFFFFu;
@@ -1770,14 +1795,14 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         ClearDw[3]       = Stencil;
         uint32_t D24Mask = (Pass.ClearDepth ? 0x7u : 0u) | (Pass.ClearStencil ? 0x8u : 0u);
         EmitA2dSolidFill (Pass.DepthGpuIova, DepthPitch, Pass.Width, Pass.Height, FMT6_8_8_8_8_UNORM, WZYX,
-                          OUTPUT_IFMT_2D_FLOAT, false, D24Mask, ClearDw);
+                          OUTPUT_IFMT_2D_FLOAT, false, PassMsaa, D24Mask, ClearDw);
       }
     }
 
     if (HasStencil && Pass.ClearStencil) {
       uint32_t ClearDw[4] = {Pass.ClearStencilVal, 0u, 0u, 0u};
       EmitA2dSolidFill (Pass.StencilGpuIova, StencilPitch, Pass.Width, Pass.Height, FMT6_8_UINT, WZYX,
-                        OUTPUT_IFMT_2D_UINT, false, 0xFu, ClearDw);
+                        OUTPUT_IFMT_2D_UINT, false, PassMsaa, 0xFu, ClearDw);
     }
 
     Cs.EmitWaitForIdle ();
@@ -1851,16 +1876,20 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
   Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MIN, A6XX_RB_VIEWPORT_ZCLAMP_MIN (0.0f));
   Cs.EmitReg (REG_A6XX_RB_VIEWPORT_ZCLAMP_MAX, A6XX_RB_VIEWPORT_ZCLAMP_MAX (1.0f));
 
-  // MSAA = 1x.
-  Cs.EmitReg (REG_A6XX_GRAS_SC_RAS_MSAA_CNTL, A6XX_GRAS_SC_RAS_MSAA_CNTL_SAMPLES (MSAA_ONE));
-  Cs.EmitReg (REG_A6XX_GRAS_SC_DEST_MSAA_CNTL,
-              A6XX_GRAS_SC_DEST_MSAA_CNTL_SAMPLES (MSAA_ONE) | A6XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE);
-  Cs.EmitReg (REG_A6XX_RB_RAS_MSAA_CNTL, A6XX_RB_RAS_MSAA_CNTL_SAMPLES (MSAA_ONE));
+  // MSAA rasterization and render-target sample configuration (1x, 2x, 4x).
+  bool IsMsaa = (PassMsaa != MSAA_ONE);
+  Cs.EmitReg (REG_A6XX_GRAS_SC_RAS_MSAA_CNTL, A6XX_GRAS_SC_RAS_MSAA_CNTL_SAMPLES (PassMsaa));
+  Cs.EmitReg (REG_A6XX_GRAS_SC_DEST_MSAA_CNTL, A6XX_GRAS_SC_DEST_MSAA_CNTL_SAMPLES (PassMsaa) |
+                                                 (IsMsaa ? 0u : A6XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE));
+  Cs.EmitReg (REG_A6XX_GRAS_SC_MSAA_SAMPLE_POS_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_RB_RAS_MSAA_CNTL, A6XX_RB_RAS_MSAA_CNTL_SAMPLES (PassMsaa));
   Cs.EmitReg (REG_A6XX_RB_DEST_MSAA_CNTL,
-              A6XX_RB_DEST_MSAA_CNTL_SAMPLES (MSAA_ONE) | A6XX_RB_DEST_MSAA_CNTL_MSAA_DISABLE);
-  Cs.EmitReg (REG_A6XX_TPL1_RAS_MSAA_CNTL, A6XX_TPL1_RAS_MSAA_CNTL_SAMPLES (MSAA_ONE));
+              A6XX_RB_DEST_MSAA_CNTL_SAMPLES (PassMsaa) | (IsMsaa ? 0u : A6XX_RB_DEST_MSAA_CNTL_MSAA_DISABLE));
+  Cs.EmitReg (REG_A6XX_RB_MSAA_SAMPLE_POS_CNTL, 0u);
+  Cs.EmitReg (REG_A6XX_TPL1_RAS_MSAA_CNTL, A6XX_TPL1_RAS_MSAA_CNTL_SAMPLES (PassMsaa));
   Cs.EmitReg (REG_A6XX_TPL1_DEST_MSAA_CNTL,
-              A6XX_TPL1_DEST_MSAA_CNTL_SAMPLES (MSAA_ONE) | A6XX_TPL1_DEST_MSAA_CNTL_MSAA_DISABLE);
+              A6XX_TPL1_DEST_MSAA_CNTL_SAMPLES (PassMsaa) | (IsMsaa ? 0u : A6XX_TPL1_DEST_MSAA_CNTL_MSAA_DISABLE));
+  Cs.EmitReg (REG_A6XX_TPL1_MSAA_SAMPLE_POS_CNTL, 0u);
 
   // Program RB_MRT[0..N-1] for SYSMEM linear render targets.
   uint32_t NumRts   = static_cast<uint32_t> (Rts.size ());
@@ -2404,6 +2433,7 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
         FbTex.Height      = Rts[0].Height;
         FbTex.BytesPerRow = Rts[0].BytesPerRow;
         FbTex.Format      = Rts[0].Format;
+        FbTex.SampleCount = Rts[0].SampleCount;
         FsTexStorage.push_back (FbTex);
         FsTexPtr = &FsTexStorage;
       }
@@ -2653,10 +2683,14 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
     return false;
   }
 
-  uint32_t SrcPitch =
-    (Desc.SrcBytesPerRow != 0u) ? Desc.SrcBytesPerRow : ((Desc.SrcWidth * BytesPerPixel (Desc.SrcFormat) + 63u) & ~63u);
-  uint32_t DstPitch =
-    (Desc.DstBytesPerRow != 0u) ? Desc.DstBytesPerRow : ((Desc.DstWidth * BytesPerPixel (Desc.DstFormat) + 63u) & ~63u);
+  uint32_t SrcSamples = std::max<uint32_t> (Desc.SrcSampleCount, 1u);
+  uint32_t DstSamples = std::max<uint32_t> (Desc.DstSampleCount, 1u);
+  uint32_t SrcPitch   = (Desc.SrcBytesPerRow != 0u)
+                          ? Desc.SrcBytesPerRow
+                          : ((Desc.SrcWidth * BytesPerPixel (Desc.SrcFormat) * SrcSamples + 63u) & ~63u);
+  uint32_t DstPitch   = (Desc.DstBytesPerRow != 0u)
+                          ? Desc.DstBytesPerRow
+                          : ((Desc.DstWidth * BytesPerPixel (Desc.DstFormat) * DstSamples + 63u) & ~63u);
   if (((SrcPitch & 63u) != 0u) || ((DstPitch & 63u) != 0u)) {
     SetErr (OutError, "A2D texture copy requires 64-byte aligned pitches");
     return false;
@@ -2693,17 +2727,25 @@ EmitA2dTextureCopy (AcPm4Stream &Cs, const AcBlit2DCopyDesc &Desc, std::string *
                 A6XX_SP_A2D_OUTPUT_INFO_COLOR_FORMAT (SpDstFmt) | (DstIsSrgb ? A6XX_SP_A2D_OUTPUT_INFO_SRGB : 0u) |
                 A6XX_SP_A2D_OUTPUT_INFO_MASK (0xFu));
 
+  enum a3xx_msaa_samples SrcMsaa   = ToA6xxMsaaSamples (SrcSamples);
+  enum a3xx_msaa_samples DstMsaa   = ToA6xxMsaaSamples (DstSamples);
+  bool                   DoResolve = (SrcMsaa != MSAA_ONE) && (DstMsaa == MSAA_ONE);
+  bool                   SrcIsSrgb = IsSrgbFormat (Desc.SrcFormat);
   Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_INFO,
               A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_FORMAT (DstFmt) |
                 A6XX_RB_A2D_DEST_BUFFER_INFO_TILE_MODE (TILE6_LINEAR) |
-                A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (ToA6xxSwap (Desc.DstFormat)));
+                A6XX_RB_A2D_DEST_BUFFER_INFO_COLOR_SWAP (ToA6xxSwap (Desc.DstFormat)) |
+                A6XX_RB_A2D_DEST_BUFFER_INFO_SAMPLES (DstMsaa) | (DstIsSrgb ? A6XX_RB_A2D_DEST_BUFFER_INFO_SRGB : 0u));
   Cs.EmitReg64 (REG_A6XX_RB_A2D_DEST_BUFFER_BASE, Desc.DstGpuIova);
   Cs.EmitReg (REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, A6XX_RB_A2D_DEST_BUFFER_PITCH (DstPitch));
 
   Cs.EmitReg (REG_A6XX_TPL1_A2D_SRC_TEXTURE_INFO,
               A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_FORMAT (SrcFmt) |
                 A6XX_TPL1_A2D_SRC_TEXTURE_INFO_TILE_MODE (TILE6_LINEAR) |
-                A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP (ToA6xxSwap (Desc.SrcFormat)));
+                A6XX_TPL1_A2D_SRC_TEXTURE_INFO_COLOR_SWAP (ToA6xxSwap (Desc.SrcFormat)) |
+                A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES (SrcMsaa) |
+                (DoResolve ? A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SAMPLES_AVERAGE : 0u) |
+                (SrcIsSrgb ? A6XX_TPL1_A2D_SRC_TEXTURE_INFO_SRGB : 0u));
   Cs.EmitReg (REG_A6XX_TPL1_A2D_SRC_TEXTURE_SIZE, A6XX_TPL1_A2D_SRC_TEXTURE_SIZE_WIDTH (Desc.SrcWidth - 1u) |
                                                     A6XX_TPL1_A2D_SRC_TEXTURE_SIZE_HEIGHT (Desc.SrcHeight - 1u));
   Cs.EmitReg64 (REG_A6XX_TPL1_A2D_SRC_TEXTURE_BASE, Desc.SrcGpuIova);

@@ -452,13 +452,14 @@
   _pitchAlignShift    = 6u;
   _min3dLayerSize     = 0u;
   std::memset (_mips, 0, sizeof (_mips));
-  if (_sampleCount > 1u) {
+  if ((_sampleCount != 1u) && (_sampleCount != 2u) && (_sampleCount != 4u)) {
     char Detail[48];
     std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (_sampleCount));
     [_device logGapOnce:"tex.msaa" detail:Detail];
   }
   if ((_textureType != MTLTextureType1D) && (_textureType != MTLTextureType2D) &&
-      (_textureType != MTLTextureType2DArray) && (_textureType != MTLTextureTypeCube) &&
+      (_textureType != MTLTextureType2DArray) && (_textureType != MTLTextureType2DMultisample) &&
+      (_textureType != MTLTextureType2DMultisampleArray) && (_textureType != MTLTextureTypeCube) &&
       (_textureType != MTLTextureType3D)) {
     char Key[32];
     char Detail[64];
@@ -487,15 +488,17 @@
   _device = device;
   [self initCommonFromDescriptor:descriptor];
 
-  // Compute exact A6xx TILE6_LINEAR mipmap layout matching Mesa fdl/fd6_layout.c.
+  // Compute exact A6xx TILE6_LINEAR mipmap & MSAA layout matching Mesa fdl/fd6_layout.c.
   uint32_t Bpp      = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
+  uint32_t Samples  = static_cast<uint32_t> (std::max<NSUInteger> (_sampleCount, 1u));
+  uint32_t Cpp      = Bpp * Samples;
   uint32_t CppShift = 0u;
-  while ((1u << CppShift) < Bpp) {
+  while ((1u << CppShift) < Cpp) {
     ++CppShift;
   }
   _pitchAlignShift     = 6u + CppShift;
   uint32_t PitchAlign  = 1u << _pitchAlignShift;
-  uint32_t Pitch0      = (static_cast<uint32_t> (_width) * Bpp + PitchAlign - 1u) & ~(PitchAlign - 1u);
+  uint32_t Pitch0      = (static_cast<uint32_t> (_width) * Cpp + PitchAlign - 1u) & ~(PitchAlign - 1u);
   uint32_t MipCount    = std::min<uint32_t> (static_cast<uint32_t> (_mipmapLevelCount), AcAdreno::kAcMaxMipLevels);
   _mipmapLevelCount    = MipCount;
   bool     Is3D        = (_textureType == MTLTextureType3D);

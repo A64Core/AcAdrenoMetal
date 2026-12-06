@@ -34,6 +34,7 @@ struct BoundTextureSlot {
   uint32_t                ArrayLength     = 1u;
   uint32_t                BytesPerImage   = 0u;
   uint32_t                MipLevels       = 1u;
+  uint32_t                SampleCount     = 1u;
   uint32_t                PitchAlignShift = 6u;
   uint32_t                Min3dLayerSize  = 0u;
   AcAdreno::AcTextureType Type            = AcAdreno::AcTextureType::Tex2D;
@@ -54,6 +55,7 @@ MakeBoundTextureSlot (AcAdrenoMetalTexture *Tex)
   Slot.ArrayLength     = static_cast<uint32_t> (Tex.arrayLength);
   Slot.BytesPerImage   = Tex.bytesPerImage;
   Slot.MipLevels       = static_cast<uint32_t> (std::max<NSUInteger> (Tex.mipmapLevelCount, 1u));
+  Slot.SampleCount     = static_cast<uint32_t> (std::max<NSUInteger> (Tex.sampleCount, 1u));
   Slot.PitchAlignShift = Tex.pitchAlignShift;
   Slot.Min3dLayerSize  = Tex.min3dLayerSize;
   Slot.Type            = Tex.adrenoTextureType;
@@ -75,6 +77,7 @@ ToTextureBinding (uint32_t SlotIdx, const BoundTextureSlot &S)
   B.ArrayLength     = S.ArrayLength;
   B.BytesPerImage   = S.BytesPerImage;
   B.MipLevels       = S.MipLevels;
+  B.SampleCount     = S.SampleCount;
   B.PitchAlignShift = S.PitchAlignShift;
   B.Min3dLayerSize  = S.Min3dLayerSize;
   B.Type            = S.Type;
@@ -639,6 +642,7 @@ MtlCullToAc (MTLCullMode Mode)
       _passDesc.Height       = Mi.Height;
       _passDesc.BytesPerRow  = Mi.Pitch;
       _passDesc.ColorFormat  = Tex.adrenoFormat;
+      _passDesc.SampleCount  = static_cast<uint32_t> (std::max<NSUInteger> (Tex.sampleCount, 1u));
       _passDesc.ClearColor   = (Att.loadAction == MTLLoadActionClear);
       _passDesc.ClearRgba[0] = static_cast<float> (Att.clearColor.red);
       _passDesc.ClearRgba[1] = static_cast<float> (Att.clearColor.green);
@@ -651,6 +655,7 @@ MtlCullToAc (MTLCullMode Mode)
       Extra.Height       = Mi.Height;
       Extra.BytesPerRow  = Mi.Pitch;
       Extra.Format       = Tex.adrenoFormat;
+      Extra.SampleCount  = static_cast<uint32_t> (std::max<NSUInteger> (Tex.sampleCount, 1u));
       Extra.Clear        = (Att.loadAction == MTLLoadActionClear);
       Extra.ClearRgba[0] = static_cast<float> (Att.clearColor.red);
       Extra.ClearRgba[1] = static_cast<float> (Att.clearColor.green);
@@ -692,8 +697,9 @@ MtlCullToAc (MTLCullMode Mode)
     _passDesc.ClearDepth       = (DepthAtt.loadAction == MTLLoadActionClear);
     _passDesc.ClearDepthVal    = static_cast<float> (DepthAtt.clearDepth);
     if (_passDesc.Width == 0u) {
-      _passDesc.Width  = DMi.Width;
-      _passDesc.Height = DMi.Height;
+      _passDesc.Width       = DMi.Width;
+      _passDesc.Height      = DMi.Height;
+      _passDesc.SampleCount = static_cast<uint32_t> (std::max<NSUInteger> (DTex.sampleCount, 1u));
     }
   }
 
@@ -727,8 +733,9 @@ MtlCullToAc (MTLCullMode Mode)
       _passDesc.StencilBytesPerRow = SMi.Pitch;
     }
     if (_passDesc.Width == 0u) {
-      _passDesc.Width  = SMi.Width;
-      _passDesc.Height = SMi.Height;
+      _passDesc.Width       = SMi.Width;
+      _passDesc.Height      = SMi.Height;
+      _passDesc.SampleCount = static_cast<uint32_t> (std::max<NSUInteger> (STex.sampleCount, 1u));
     }
   }
   if ((DepthAtt != nil) && (DepthAtt.resolveTexture != nil)) {
@@ -1490,9 +1497,13 @@ MtlCullToAc (MTLCullMode Mode)
     if ((CopyW == 0u) || (CopyH == 0u)) {
       continue;
     }
-    bool CanUseA2d = ((SMi.Pitch & 63u) == 0u) && ((DMi.Pitch & 63u) == 0u) && (Rc.Src.gpuIova != 0ULL) &&
-                     (Rc.Dst.gpuIova != 0ULL) && (AcAdreno::AcPixelFormatBytesPerPixel (Rc.Src.adrenoFormat) == 4u) &&
-                     (AcAdreno::AcPixelFormatBytesPerPixel (Rc.Dst.adrenoFormat) == 4u);
+    uint32_t SrcBpp        = AcAdreno::AcPixelFormatBytesPerPixel (Rc.Src.adrenoFormat);
+    uint32_t DstBpp        = AcAdreno::AcPixelFormatBytesPerPixel (Rc.Dst.adrenoFormat);
+    bool     IsMsaaResolve = (Rc.Src.sampleCount > 1u) && (Rc.Dst.sampleCount == 1u);
+    bool     FmtOk         = IsMsaaResolve ? ((SrcBpp >= 1u) && (SrcBpp <= 8u) && (DstBpp >= 1u) && (DstBpp <= 8u))
+                                           : ((SrcBpp == 4u) && (DstBpp == 4u));
+    bool     PitchOk       = ((SMi.Pitch & 63u) == 0u) && ((DMi.Pitch & 63u) == 0u);
+    bool     CanUseA2d     = PitchOk && (Rc.Src.gpuIova != 0ULL) && (Rc.Dst.gpuIova != 0ULL) && FmtOk;
     if (CanUseA2d) {
       AcAdreno::AcCommandPoolEntry *PoolEntry = [_cmdBuf ensureCommandPool];
       if (PoolEntry != nullptr) {
@@ -1502,11 +1513,13 @@ MtlCullToAc (MTLCullMode Mode)
         Desc.SrcHeight      = SMi.Height;
         Desc.SrcBytesPerRow = SMi.Pitch;
         Desc.SrcFormat      = Rc.Src.adrenoFormat;
+        Desc.SrcSampleCount = static_cast<uint32_t> (std::max<NSUInteger> (Rc.Src.sampleCount, 1u));
         Desc.DstGpuIova     = Rc.Dst.gpuIova + DstOff;
         Desc.DstWidth       = DMi.Width;
         Desc.DstHeight      = DMi.Height;
         Desc.DstBytesPerRow = DMi.Pitch;
         Desc.DstFormat      = Rc.Dst.adrenoFormat;
+        Desc.DstSampleCount = static_cast<uint32_t> (std::max<NSUInteger> (Rc.Dst.sampleCount, 1u));
         Desc.CopyWidth      = CopyW;
         Desc.CopyHeight     = CopyH;
         Desc.ScratchTsIova  = PoolEntry->ScratchTs.GpuIova;
@@ -1725,6 +1738,7 @@ MtlCullToAc (MTLCullMode Mode)
       Desc.SrcHeight      = SMi.Height;
       Desc.SrcBytesPerRow = SMi.Pitch;
       Desc.SrcFormat      = Src.adrenoFormat;
+      Desc.SrcSampleCount = static_cast<uint32_t> (std::max<NSUInteger> (Src.sampleCount, 1u));
       Desc.SrcX           = static_cast<uint32_t> (sourceOrigin.x);
       Desc.SrcY           = static_cast<uint32_t> (sourceOrigin.y);
       Desc.DstGpuIova     = Dst.gpuIova + DstSliceOff;
@@ -1732,6 +1746,7 @@ MtlCullToAc (MTLCullMode Mode)
       Desc.DstHeight      = DMi.Height;
       Desc.DstBytesPerRow = DMi.Pitch;
       Desc.DstFormat      = Dst.adrenoFormat;
+      Desc.DstSampleCount = static_cast<uint32_t> (std::max<NSUInteger> (Dst.sampleCount, 1u));
       Desc.DstX           = static_cast<uint32_t> (destinationOrigin.x);
       Desc.DstY           = static_cast<uint32_t> (destinationOrigin.y);
       Desc.CopyWidth      = static_cast<uint32_t> (sourceSize.width);

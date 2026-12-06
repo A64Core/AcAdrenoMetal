@@ -242,6 +242,7 @@ struct AcTextureBinding {
   uint32_t      ArrayLength     = 1;
   uint32_t      BytesPerImage   = 0;
   uint32_t      MipLevels       = 1;
+  uint32_t      SampleCount     = 1;
   uint32_t      PitchAlignShift = 6; // log2(pitch alignment in bytes); >= 6
   uint32_t      Min3dLayerSize  = 0; // Last-level slice size for 3D textures (TEX_MEMOBJ_3_MIN_LAYERSZ)
   AcTextureType Type            = AcTextureType::Tex2D;
@@ -314,6 +315,7 @@ struct AcBlit2DCopyDesc {
   uint32_t      SrcHeight      = 0u;
   uint32_t      SrcBytesPerRow = 0u;
   AcPixelFormat SrcFormat      = AcPixelFormat::BGRA8Unorm;
+  uint32_t      SrcSampleCount = 1u;
   uint32_t      SrcX           = 0u;
   uint32_t      SrcY           = 0u;
   uint64_t      DstGpuIova     = 0ULL;
@@ -321,6 +323,7 @@ struct AcBlit2DCopyDesc {
   uint32_t      DstHeight      = 0u;
   uint32_t      DstBytesPerRow = 0u;
   AcPixelFormat DstFormat      = AcPixelFormat::BGRA8Unorm;
+  uint32_t      DstSampleCount = 1u;
   uint32_t      DstX           = 0u;
   uint32_t      DstY           = 0u;
   uint32_t      CopyWidth      = 0u;
@@ -334,6 +337,7 @@ struct AcColorAttachmentDesc {
   uint32_t      Height       = 0u;
   uint32_t      BytesPerRow  = 0u;
   AcPixelFormat Format       = AcPixelFormat::BGRA8Unorm;
+  uint32_t      SampleCount  = 1u;
   bool          Clear        = false;
   float         ClearRgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 };
@@ -344,6 +348,7 @@ struct AcRenderPassDesc {
   uint32_t                           Height       = 0;
   uint32_t                           BytesPerRow  = 0;
   AcPixelFormat                      ColorFormat  = AcPixelFormat::BGRA8Unorm;
+  uint32_t                           SampleCount  = 1u;
   bool                               ClearColor   = false;
   float                              ClearRgba[4] = {0.0f, 0.0f, 0.0f, 1.0f};
   std::vector<AcColorAttachmentDesc> ExtraColorAttachments; // RT1..RT3

@@ -267,7 +267,8 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
       break;
     }
   }
-  if (descriptor.rasterSampleCount > 1u) {
+  if ((descriptor.rasterSampleCount > 1u) && (descriptor.rasterSampleCount != 2u) &&
+      (descriptor.rasterSampleCount != 4u)) {
     char Detail[32];
     std::snprintf (Detail, sizeof (Detail), "samples=%lu", static_cast<unsigned long> (descriptor.rasterSampleCount));
     [device logGapOnce:"pso.msaa" detail:Detail];

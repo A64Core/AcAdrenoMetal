@@ -263,6 +263,7 @@ AcTextureTypeFromMtl (MTLTextureType Type)
     case MTLTextureType1DArray:
       return AcTextureType::Tex1D;
     case MTLTextureType2DArray:
+    case MTLTextureType2DMultisampleArray:
       return AcTextureType::Tex2DArray;
     case MTLTextureType3D:
       return AcTextureType::Tex3D;
@@ -1418,12 +1419,12 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
 - (BOOL)supportsSampleCount:(NSUInteger)sampleCount
 {
-  return (sampleCount == 1u);
+  return (sampleCount == 1u) || (sampleCount == 2u) || (sampleCount == 4u);
 }
 
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
 {
-  return (sampleCount == 1u);
+  return (sampleCount == 1u) || (sampleCount == 2u) || (sampleCount == 4u);
 }
 
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count
@@ -1793,10 +1794,12 @@ AcHandleUnhandledInvocation (id DeviceObj, id Target, NSInvocation *Inv)
 
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc
 {
-  uint32_t        Bpp  = AcAdreno::AcPixelFormatBytesPerPixel (AcAdreno::AcPixelFormatFromMtl (desc.pixelFormat));
-  size_t          Row  = (static_cast<size_t> (desc.width) * Bpp + 63u) & ~size_t (63u);
-  size_t          Size = std::max<size_t> (Row * std::max<NSUInteger> (desc.height, 1u), 64u);
-  MTLSizeAndAlign Res  = {Size, 64u};
+  uint32_t        Bpp     = AcAdreno::AcPixelFormatBytesPerPixel (AcAdreno::AcPixelFormatFromMtl (desc.pixelFormat));
+  size_t          Samples = std::max<NSUInteger> (desc.sampleCount, 1u);
+  size_t          Row     = (static_cast<size_t> (desc.width) * Bpp * Samples + 63u) & ~size_t (63u);
+  size_t          HAlloc  = (std::max<NSUInteger> (desc.height, 1u) + 3u) & ~size_t (3u);
+  size_t          Size    = std::max<size_t> (Row * HAlloc, 64u);
+  MTLSizeAndAlign Res     = {Size, 64u};
   return Res;
 }
 
