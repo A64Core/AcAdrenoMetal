@@ -2506,9 +2506,8 @@ EmitSysmemRenderPass (AcPm4Stream &Cs, AcLinearPool &Pool, const AcRenderPassDes
 
       bool    HasFragCoord = Fs.UsesFragCoord && (Fs.FragCoordRegId != kInvalidReg);
       uint8_t CoordMask    = HasFragCoord ? ((Fs.FragCoordCompMask != 0u) ? Fs.FragCoordCompMask : 0xFu) : 0u;
-      bool    HasZwCoord   = HasFragCoord && ((CoordMask & 0xCu) != 0u);
       uint8_t XyCoordReg   = HasFragCoord ? Fs.FragCoordRegId : kInvalidReg;
-      uint8_t ZwCoordReg   = HasZwCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
+      uint8_t ZwCoordReg   = HasFragCoord ? static_cast<uint8_t> (Fs.FragCoordRegId + 2u) : kInvalidReg;
       bool    UsesFace     = (Fs.FaceRegId != kInvalidReg);
       bool    UsesSampleId = (Fs.SampleIdRegId != kInvalidReg);
       bool    UsesSampMask = (Fs.SampleMaskRegId != kInvalidReg);
