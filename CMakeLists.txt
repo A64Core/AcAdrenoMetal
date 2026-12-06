@@ -232,6 +232,8 @@ if(APPLE)
       "-framework IOSurface"
       "-framework CoreImage"
       "-framework CoreGraphics"
+      "-framework CoreText"
+      "-framework QuartzCore"
     )
   endif()
 endif()
