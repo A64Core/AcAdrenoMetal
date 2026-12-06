@@ -594,8 +594,13 @@ MtlCullToAc (MTLCullMode Mode)
       _resolves.push_back (Rc);
     }
 
-    AcAdreno::AcMipLevelInfo Mi       = [Tex mipLevelInfo:Att.level];
-    uint64_t                 SliceOff = [Tex byteOffsetForLevel:Att.level slice:(Att.slice + Att.depthPlane)];
+    AcAdreno::AcMipLevelInfo Mi = [Tex mipLevelInfo:Att.level];
+    if ((Mi.Pitch & 63u) != 0u) {
+      char Detail[64];
+      std::snprintf (Detail, sizeof (Detail), "rt=%u bpr=%u %ux%u", rt, Mi.Pitch, Mi.Width, Mi.Height);
+      [_cmdBuf.adrenoDevice logGapOnce:"rp.unalignedPitch" detail:Detail];
+    }
+    uint64_t SliceOff = [Tex byteOffsetForLevel:Att.level slice:(Att.slice + Att.depthPlane)];
     if (rt == 0u) {
       _passDesc.ColorGpuIova = Tex.gpuIova + SliceOff;
       _passDesc.Width        = Mi.Width;
@@ -669,6 +674,12 @@ MtlCullToAc (MTLCullMode Mode)
       _passDesc.Width  = SMi.Width;
       _passDesc.Height = SMi.Height;
     }
+  }
+  if ((DepthAtt != nil) && (DepthAtt.resolveTexture != nil)) {
+    [_cmdBuf.adrenoDevice logGapOnce:"rp.depthResolve" detail:""];
+  }
+  if ((StencilAtt != nil) && (StencilAtt.resolveTexture != nil)) {
+    [_cmdBuf.adrenoDevice logGapOnce:"rp.stencilResolve" detail:""];
   }
   if (descriptor.renderTargetArrayLength > 1u) {
     char Detail[48];
@@ -1668,6 +1679,12 @@ MtlCullToAc (MTLCullMode Mode)
     }
   }
 
+  if (Src.adrenoFormat != Dst.adrenoFormat) {
+    char Detail[64];
+    std::snprintf (Detail, sizeof (Detail), "src=%lu dst=%lu", static_cast<unsigned long> (Src.pixelFormat),
+                   static_cast<unsigned long> (Dst.pixelFormat));
+    [_cmdBuf.adrenoDevice logGapOnce:"blit.hostFormatMismatch" detail:Detail];
+  }
   uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (Src.adrenoFormat);
   for (NSUInteger z = 0; z < DepthCount; ++z) {
     AcAdreno::AcCommandOp Op;

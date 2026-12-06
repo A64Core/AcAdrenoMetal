@@ -601,6 +601,13 @@
     uint32_t Bpp = AcAdreno::AcPixelFormatBytesPerPixel (_adrenoFormat);
     _bytesPerRow = static_cast<uint32_t> ((_width * Bpp + 63u) & ~NSUInteger (63u));
   }
+  if ((_bytesPerRow & 63u) != 0u) {
+    char Detail[80];
+    std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu plane=%lu", _bytesPerRow,
+                   static_cast<unsigned long> (_width), static_cast<unsigned long> (_height),
+                   static_cast<unsigned long> (_pixelFormat), static_cast<unsigned long> (plane));
+    [_device logGapOnce:"tex.iosUnalignedPitch" detail:Detail];
+  }
   _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   _mips[0].Offset = 0ULL;
   _mips[0].Width  = static_cast<uint32_t> (_width);
@@ -628,7 +635,13 @@
   _backingBuffer = buffer;
   _bufferOffset  = offset;
   [self initCommonFromDescriptor:descriptor];
-  _bytesPerRow    = static_cast<uint32_t> (bytesPerRow);
+  _bytesPerRow = static_cast<uint32_t> (bytesPerRow);
+  if ((_bytesPerRow & 63u) != 0u) {
+    char Detail[64];
+    std::snprintf (Detail, sizeof (Detail), "bpr=%u %lux%lu fmt=%lu", _bytesPerRow, static_cast<unsigned long> (_width),
+                   static_cast<unsigned long> (_height), static_cast<unsigned long> (_pixelFormat));
+    [_device logGapOnce:"tex.bufUnalignedPitch" detail:Detail];
+  }
   _bytesPerImage  = static_cast<uint32_t> (static_cast<size_t> (_bytesPerRow) * _height);
   _mips[0].Offset = 0ULL;
   _mips[0].Width  = static_cast<uint32_t> (_width);
@@ -1400,6 +1413,21 @@
   }
   _device      = device;
   _samplerDesc = AcAdreno::AcSamplerDescFromMtl (descriptor);
+  if (descriptor != nil) {
+    if (descriptor.compareFunction != MTLCompareFunctionNever) {
+      char Detail[32];
+      std::snprintf (Detail, sizeof (Detail), "fn=%lu", static_cast<unsigned long> (descriptor.compareFunction));
+      [_device logGapOnce:"samp.compare" detail:Detail];
+    }
+    if (descriptor.maxAnisotropy > 1u) {
+      char Detail[32];
+      std::snprintf (Detail, sizeof (Detail), "max=%lu", static_cast<unsigned long> (descriptor.maxAnisotropy));
+      [_device logGapOnce:"samp.aniso" detail:Detail];
+    }
+    if ([descriptor respondsToSelector:@selector (lodAverage)] && descriptor.lodAverage) {
+      [_device logGapOnce:"samp.lodAvg" detail:""];
+    }
+  }
   return self;
 }
 

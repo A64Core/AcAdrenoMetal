@@ -221,6 +221,12 @@ AcColorWriteMaskFromMtl (MTLColorWriteMask Mask)
       }
       return nil;
     }
+    for (const auto &In : _fragmentShader->Bindings.Inputs) {
+      if (In.Kind == AcAdreno::AcBindingKind::RenderTargetInput) {
+        [device logGapOnce:"pso.fbfetch" detail:_fragmentShader->Bindings.EntryName.c_str ()];
+        break;
+      }
+    }
   } else {
     // A6xx hardware requires a valid fragment shader base even for depth/stencil-only draws.
     _fragmentShader = [device emptyFragmentShader];
