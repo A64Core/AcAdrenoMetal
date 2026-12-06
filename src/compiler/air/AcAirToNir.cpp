@@ -736,13 +736,26 @@ AirToNirTranslator::InitInputsAndOutputs (std::string *OutError)
               SvDef = nir_u2uN (&mB, SvDef, Bits);
             }
             break;
-          case AcSystemValue::ThreadsPerGrid:
-            // Stored in ir3 CS driver params vec4[1].xyz (base_workgroup_id slot, unused by Metal).
-            SvDef = ResizeVec (nir_load_base_workgroup_id (&mB, 32u), Comps);
+          case AcSystemValue::ThreadsPerGrid: {
+            // Read exact dispatch grid dimensions (uint32[3]) from dedicated UBO0 slot without aliasing
+            // ir3 base_workgroup_id (which nir_lower_compute_system_values adds into global_invocation_id).
+            unsigned LoadComps = std::min<unsigned> (Comps, 3u);
+            if (Bindings.ThreadsPerGridUboOffset != UINT32_MAX) {
+              _nir_load_ubo_indices Idx = {};
+              Idx.align_mul             = 16u;
+              Idx.range_base            = 0u;
+              Idx.range                 = Bindings.Ubo0SizeBytes;
+              SvDef = _nir_build_load_ubo (&mB, LoadComps, 32u, nir_imm_int (&mB, 0),
+                                           nir_imm_int (&mB, Bindings.ThreadsPerGridUboOffset), Idx);
+            } else {
+              SvDef = nir_imm_zero (&mB, LoadComps, 32u);
+            }
+            SvDef = ResizeVec (SvDef, Comps);
             if (Bits != 32u) {
               SvDef = nir_u2uN (&mB, SvDef, Bits);
             }
             break;
+          }
           case AcSystemValue::ThreadIndexInThreadgroup:
             SvDef = nir_load_local_invocation_index (&mB);
             if (Bits != 32u) {

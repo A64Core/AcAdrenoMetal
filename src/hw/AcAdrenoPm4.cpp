@@ -854,11 +854,13 @@ EmitLoadState6Direct (AcPm4Stream &Cs, uint32_t Opcode, enum a6xx_state_type Sta
   }
 }
 
-// Builds UBO0 byte payload containing 64-bit GPU IOVAs, uploads UBO descriptors, pushed ranges, and immediates.
+// Builds UBO0 byte payload containing 64-bit GPU IOVAs (and optional compute threads_per_grid),
+// then uploads UBO descriptors, pushed ranges, and immediates.
 bool
 UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader &Shader, uint64_t ShaderIova,
                           const std::vector<AcBufferBinding> &Buffers, uint32_t LoadOpcode,
-                          enum a6xx_state_block StateBlock, std::string *OutError)
+                          enum a6xx_state_block StateBlock, std::string *OutError,
+                          const uint32_t *GridThreads = nullptr)
 {
   auto EmitUboDesc = [&] (uint32_t Slot, uint64_t Iova, uint32_t SizeBytes) {
     uint32_t SizeVec4 = std::min<uint32_t> (std::max<uint32_t> ((SizeBytes + 15u) / 16u, 1u), 0x7FFFu);
@@ -878,6 +880,10 @@ UploadStageUbo0AndConsts (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledS
       if ((It != Shader.Bindings.BufferUboOffsets.end ()) && (It->second + 8u <= Ubo0.size ())) {
         std::memcpy (Ubo0.data () + It->second, &Buf.GpuIova, sizeof (Buf.GpuIova));
       }
+    }
+    if ((GridThreads != nullptr) && (Shader.Bindings.ThreadsPerGridUboOffset != UINT32_MAX) &&
+        (Shader.Bindings.ThreadsPerGridUboOffset + 12u <= Ubo0.size ())) {
+      std::memcpy (Ubo0.data () + Shader.Bindings.ThreadsPerGridUboOffset, GridThreads, 3u * sizeof (uint32_t));
     }
     AcPoolSlice Ubo0Slice;
     if (!Pool.Upload (Ubo0.data (), Ubo0.size (), 64u, &Ubo0Slice)) {
@@ -1434,23 +1440,26 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
   uint32_t Gy = std::max<uint32_t> (Desc.GridGroups[1], 1u);
   uint32_t Gz = std::max<uint32_t> (Desc.GridGroups[2], 1u);
 
-  // 7. Upload driver params (num_workgroups, threads_per_grid in base_group slot, local_size).
+  uint32_t GridThreads[3] = {
+    (Desc.GridThreads[0] != 0u) ? Desc.GridThreads[0] : (Lx * Gx),
+    (Desc.GridThreads[1] != 0u) ? Desc.GridThreads[1] : (Ly * Gy),
+    (Desc.GridThreads[2] != 0u) ? Desc.GridThreads[2] : (Lz * Gz),
+  };
+
+  // 7. Upload driver params (num_workgroups, zero base_group, local_size).
   if (Shader.DriverParamsSizeVec4 > 0u) {
-    uint32_t Tx         = (Desc.GridThreads[0] != 0u) ? Desc.GridThreads[0] : (Lx * Gx);
-    uint32_t Ty         = (Desc.GridThreads[1] != 0u) ? Desc.GridThreads[1] : (Ly * Gy);
-    uint32_t Tz         = (Desc.GridThreads[2] != 0u) ? Desc.GridThreads[2] : (Lz * Gz);
     uint32_t Params[16] = {};
     // ir3 CS driver param layout (fd6_const.cc):
     // vec4[0]: { num_workgroups.x, y, z, work_dim }
-    // vec4[1]: { threads_per_grid.x, y, z (aliased to base_group), subgroup_size }
+    // vec4[1]: { base_group.x (0), y (0), z (0), subgroup_size }
     // vec4[2]: { local_size.x, y, z, 0 }
     Params[0]        = Gx;
     Params[1]        = Gy;
     Params[2]        = Gz;
     Params[3]        = 3u;
-    Params[4]        = Tx;
-    Params[5]        = Ty;
-    Params[6]        = Tz;
+    Params[4]        = 0u;
+    Params[5]        = 0u;
+    Params[6]        = 0u;
     Params[7]        = (ThrSz == THREAD128) ? 128u : 64u;
     Params[8]        = Lx;
     Params[9]        = Ly;
@@ -1461,9 +1470,9 @@ EmitComputeDispatch (AcPm4Stream &Cs, AcLinearPool &Pool, const AcCompiledShader
                           Params, NumVec4 * 4u);
   }
 
-  // 8. Upload UBO0 buffer pointers, constant data UBO, immediates, textures, samplers, and CS UAV/IBO descriptors.
-  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, IsaIova, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER,
-                                 OutError)) {
+  // 8. Upload UBO0 buffer pointers (and threads_per_grid), constant data UBO, immediates, textures, samplers, UAVs.
+  if (!UploadStageUbo0AndConsts (Cs, Pool, Shader, IsaIova, Desc.Buffers, CP_LOAD_STATE6_FRAG, SB6_CS_SHADER, OutError,
+                                 GridThreads)) {
     return false;
   }
   if (!UploadStageTexturesAndSamplers (Cs, Pool, Shader, Desc.Textures, Desc.Samplers, CP_LOAD_STATE6_FRAG, SB6_CS_TEX,

@@ -484,13 +484,14 @@ entry:
       fprintf (stderr, "FAIL: synthetic sat_grid_cs: %s\n", Err.c_str ());
       return false;
     }
-    if (Out.DriverParamsSizeVec4 < 2u) {
-      fprintf (stderr, "FAIL: synthetic sat_grid_cs missing driver params for threads_per_grid (size=%u)\n",
-               Out.DriverParamsSizeVec4);
+    if ((Out.Bindings.ThreadsPerGridUboOffset == UINT32_MAX) ||
+        (Out.Bindings.Ubo0SizeBytes < Out.Bindings.ThreadsPerGridUboOffset + 16u)) {
+      fprintf (stderr, "FAIL: synthetic sat_grid_cs missing UBO0 slot for threads_per_grid (off=%u ubo0=%u)\n",
+               Out.Bindings.ThreadsPerGridUboOffset, Out.Bindings.Ubo0SizeBytes);
       return false;
     }
-    printf ("PASS: synthetic sat_grid_cs -> %3zu dwords (driverParams=%u vec4s)\n", Out.IsaDwords.size (),
-            Out.DriverParamsSizeVec4);
+    printf ("PASS: synthetic sat_grid_cs -> %3zu dwords (threadsPerGridUboOff=%u, ubo0=%u)\n", Out.IsaDwords.size (),
+            Out.Bindings.ThreadsPerGridUboOffset, Out.Bindings.Ubo0SizeBytes);
   }
 
   return true;

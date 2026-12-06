@@ -162,9 +162,11 @@ struct AcShaderBindingMap {
   std::vector<AcAirSamplerDesc>                              EmbeddedSamplers;
   std::unordered_map<const llvm::GlobalVariable *, uint32_t> EmbeddedSamplerSlots;
 
-  // UBO0 layout: maps Metal buffer slot (0..30) -> byte offset in UBO0 holding its 64-bit GPU IOVA.
+  // UBO0 layout: maps Metal buffer slot (0..30) -> byte offset in UBO0 holding its 64-bit GPU IOVA,
+  // plus an optional 16-byte aligned uint32[3] slot for compute [[threads_per_grid]].
   std::unordered_map<uint32_t, uint32_t> BufferUboOffsets;
-  uint32_t                               Ubo0SizeBytes = 0;
+  uint32_t                               ThreadsPerGridUboOffset = UINT32_MAX;
+  uint32_t                               Ubo0SizeBytes           = 0;
 
   // Varying semantic -> VARYING_SLOT_VAR0 + idx mapping (deterministic order if no linker map given).
   std::unordered_map<std::string, uint32_t> VaryingSlots;

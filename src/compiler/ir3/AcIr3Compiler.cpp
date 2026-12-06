@@ -252,7 +252,9 @@ AcIr3Compiler::CompileAirModule (AcAirModule &AirMod, const AcCompileOptions &Op
 
   NIR_PASS (_, Nir, nir_lower_system_values);
   if (Nir->info.stage == MESA_SHADER_COMPUTE) {
-    NIR_PASS (_, Nir, nir_lower_compute_system_values, nullptr);
+    nir_lower_compute_system_values_options CsvOpts = {};
+    CsvOpts.has_base_workgroup_id                   = false;
+    NIR_PASS (_, Nir, nir_lower_compute_system_values, &CsvOpts);
   }
   NIR_PASS (_, Nir, nir_opt_dce);
   nir_shader_gather_info (Nir, nir_shader_get_entrypoint (Nir));

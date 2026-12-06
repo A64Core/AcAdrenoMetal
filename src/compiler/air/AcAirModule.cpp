@@ -1219,11 +1219,15 @@ AcAirModule::RunCleanupPasses ()
 void
 AcAirModule::FinalizeUboLayout ()
 {
-  // Assign a deterministic 8-byte slot in UBO0 for every Metal buffer(N) argument (sorted by N).
+  // Assign a deterministic 8-byte slot in UBO0 for every Metal buffer(N) argument (sorted by N),
+  // followed by a 16-byte aligned uint32[3] slot when the shader reads [[threads_per_grid]].
   std::vector<uint32_t> BufferSlots;
+  bool                  NeedsThreadsPerGrid = false;
   for (const auto &In : mBindings.Inputs) {
     if (In.Kind == AcBindingKind::Buffer) {
       BufferSlots.push_back (In.LocationIndex);
+    } else if ((In.Kind == AcBindingKind::SystemValue) && !In.Unused && (In.SysVal == AcSystemValue::ThreadsPerGrid)) {
+      NeedsThreadsPerGrid = true;
     }
   }
   std::sort (BufferSlots.begin (), BufferSlots.end ());
@@ -1233,6 +1237,12 @@ AcAirModule::FinalizeUboLayout ()
   for (uint32_t Slot : BufferSlots) {
     mBindings.BufferUboOffsets[Slot] = Offset;
     Offset += 8u;
+  }
+  mBindings.ThreadsPerGridUboOffset = UINT32_MAX;
+  if (NeedsThreadsPerGrid) {
+    Offset                            = (Offset + 15u) & ~15u;
+    mBindings.ThreadsPerGridUboOffset = Offset;
+    Offset += 16u;
   }
   // Round UBO0 size up to 16-byte alignment (A6xx UBO const upload unit).
   mBindings.Ubo0SizeBytes = (Offset + 15u) & ~15u;
